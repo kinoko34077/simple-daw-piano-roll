@@ -1,20 +1,22 @@
-// Typed RPC client. Types come straight from `server/src/actions.ts` — no
-// codegen. `createActionClient` returns a proxy that POSTs `{action, args}`
-// to `./actions` and returns the typed response.
-//
-// `import type { Actions }` is type-only by design: the client bundle never
-// pulls in any server runtime (bun:sqlite, file APIs, etc.). With
-// `verbatimModuleSyntax: true`, dropping `type` is a compile error.
+import exported from '../../../data/project-data.json';
+import { projectResponse, type Project } from './project';
 
-import type { Actions } from "../../server/src/actions";
-import { createActionClient } from "@hatch/space-sdk/client";
+export const PROJECT_STORAGE_KEY = 'simple-daw-piano-roll:project:v1';
 
-export const api = createActionClient<typeof Actions>();
-
-// Re-exported for convenience so client code can do
-//
-//     import { api, type ApiResponse } from "./api";
-//     type Article = ApiResponse<typeof api, "listArticles">["articles"][number];
-//
-// They are also available directly from "@hatch/space-sdk/client".
-export type { ApiRequest, ApiResponse } from "@hatch/space-sdk/client";
+// Keep the exported project as the initial value, never overwrite it.
+// A malformed stored value is an error, not permission to reset user data.
+export const api = {
+  async getProject(_args: Record<string, never>) {
+    const raw = localStorage.getItem(PROJECT_STORAGE_KEY);
+    return projectResponse.parse(raw === null
+      ? { project: exported.project, updatedAt: exported.projectUpdatedAt }
+      : JSON.parse(raw));
+  },
+  async saveProject({ project }: { project: Project }) {
+    const updatedAt = new Date().toISOString();
+    const value = projectResponse.parse({ project, updatedAt });
+    // Atomic replacement: if serialization/storage fails, last saved value stays intact.
+    localStorage.setItem(PROJECT_STORAGE_KEY, JSON.stringify(value));
+    return { ok: true as const, updatedAt };
+  },
+};

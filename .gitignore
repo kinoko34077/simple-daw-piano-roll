@@ -1,0 +1,5 @@
+source/node_modules/
+source/dist/
+source/client/.tsbuildinfo.client
+source/test-results/
+source/playwright-report/
