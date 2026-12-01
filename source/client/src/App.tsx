@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import type { Project } from "./project";
 import { api } from "./api";
 import {
   IconCheck,
@@ -45,7 +45,6 @@ type Note = { id: string; midi: number; start: number; duration: number; cents: 
 type Pt = { x: number; y: number };
 type Stroke = { id: string; color: string; width: number; points: Pt[] };
 type TextMemo = { id: string; x: number; y: number; text: string; color: string; size: number };
-type Project = { bpm: number; notes: Note[]; strokes: Stroke[]; texts: TextMemo[] };
 type Tool = "select" | "note" | "hand" | "pen" | "text" | "erase";
 type SelRect = { x0: number; y0: number; x1: number; y1: number };
 
@@ -691,6 +690,17 @@ export function App() {
     }, 900);
     return () => window.clearTimeout(t);
   }, [project]);
+
+  // Flush an unsaved edit before navigating away; localStorage writes synchronously.
+  useEffect(() => {
+    const flush = () => {
+      if (loadedRef.current) void api.saveProject({ project: projectRef.current }).catch(() => {
+        setSaveState("保存に失敗しました");
+      });
+    };
+    window.addEventListener("pagehide", flush);
+    return () => window.removeEventListener("pagehide", flush);
+  }, []);
 
   // Undo history: coalesce rapid changes (a whole drag, typing) into one
   // entry by committing 500ms after the project settles.
@@ -1422,6 +1432,25 @@ export function App() {
     sc.scrollTop = pan.st - (my - pan.my);
   };
 
+  // A browser emits one pointermove per finger, even for one physical
+  // two-finger movement. Classifying the first intermediate sample alone
+  // can mistake a parallel pan for a pinch. Classify the latest pair once
+  // per animation frame; discard callbacks from a finished gesture.
+  const gestureFrameRef = useRef<number | null>(null);
+  const queuePinchMove = (points: Map<number, { x: number; y: number }>) => {
+    if (gestureFrameRef.current !== null) return;
+    const gesture = pinchRef.current;
+    gestureFrameRef.current = requestAnimationFrame(() => {
+      gestureFrameRef.current = null;
+      if (!gesture || gesture !== pinchRef.current || points.size < 2) return;
+      const [a, b] = [...points.values()];
+      if (a && b) applyPinchMove(a, b);
+    });
+  };
+  useEffect(() => () => {
+    if (gestureFrameRef.current !== null) cancelAnimationFrame(gestureFrameRef.current);
+  }, []);
+
   // ---------- grid pointer handlers ----------
   const onGridDown = (e: React.PointerEvent) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -1753,10 +1782,7 @@ export function App() {
     // two-finger gesture: pinch-zoom (single locked axis) or pan,
     // decided once and locked for the rest of the gesture
     if (panRef.current && pointersRef.current.size >= 2 && scrollRef.current) {
-      const pts = [...pointersRef.current.values()];
-      const a = pts[0] ?? { x: 0, y: 0 };
-      const b = pts[1] ?? a;
-      applyPinchMove(a, b);
+      queuePinchMove(pointersRef.current);
       return;
     }
     if (deadPointersRef.current.has(e.pointerId)) return;
@@ -1895,7 +1921,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  if (query.isPending || !loadedRef.current) {
+  if (!query.error && (query.isPending || !loadedRef.current)) {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)]">
         <p className="text-sm text-[var(--dim)]">ピアノロールを読み込み中…</p>
@@ -2059,7 +2085,6 @@ export function App() {
 
   return (
     <div className="app-root flex h-dvh flex-col bg-[var(--bg)] text-[var(--text)]">
-      <SafeAreaTopScrim backgroundColor="var(--bg)" />
 
       {/* compact top bar: transport + BPM + help + menu only. Everything
           else lives in the one-line toolbar, the … menu, the help modal,
@@ -2649,10 +2674,7 @@ export function App() {
                 // pinch/pan state machine as the grid (beginPinch /
                 // applyPinchMove), including the single-axis zoom lock
                 if (keyPointersRef.current.size >= 2 && pinchRef.current && panRef.current && scrollRef.current) {
-                  const pts = [...keyPointersRef.current.values()];
-                  const a = pts[0] ?? { x: 0, y: 0 };
-                  const b = pts[1] ?? a;
-                  applyPinchMove(a, b);
+                  queuePinchMove(keyPointersRef.current);
                   return;
                 }
                 if (keyDeadRef.current.has(e.pointerId)) return;
@@ -2797,6 +2819,7 @@ export function App() {
                 return (
                   <div
                     key={n.id}
+                    data-note-id={n.id}
                     className="absolute rounded-[4px] border"
                     style={{
                       left: n.start * cellW + 1,
