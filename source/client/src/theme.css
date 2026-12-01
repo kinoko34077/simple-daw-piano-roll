@@ -1,0 +1,75 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+}
+
+/* Studio console: dark in both system modes by design (a DAW grid). */
+:root {
+  color-scheme: dark;
+  --bg: #0b0e13;
+  --surface: #14181f;
+  --surface2: #1a1f28;
+  --text: #e6edf3;
+  --dim: #8b98a9;
+  --border: #232a35;
+  --accent: #b6f09c;
+  --radius: 10px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+  /* keyboard / switch-control users always get a visible focus ring */
+  :focus-visible {
+    outline: 2px solid #5eead4;
+    outline-offset: 1px;
+  }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    overscroll-behavior: none;
+  }
+  /* Long-press must never run away into browser text selection or the
+     iOS callout (loupe / copy menu) anywhere in the app's interactive
+     areas — roll, toolbar, keys, buttons, sheets. Text fields are the
+     exception: inside input/textarea, selection and editing stay
+     fully normal. */
+  .app-root,
+  .app-root *:not(input):not(textarea) {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .app-root input,
+  .app-root textarea {
+    -webkit-touch-callout: default;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+}
+
+/* thin scrollbars for the roll */
+.roll-scroll::-webkit-scrollbar { height: 10px; width: 10px; }
+.roll-scroll::-webkit-scrollbar-thumb { background: #2b3442; border-radius: 6px; }
+.roll-scroll::-webkit-scrollbar-track { background: #0b0e13; }
+
+input[type="range"] { accent-color: #b6f09c; }
