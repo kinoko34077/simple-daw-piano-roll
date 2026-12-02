@@ -277,14 +277,15 @@ export function useTransport({ project, projectRef, loop, loopRange, metroOn, vo
   };
 
   // All playback-affecting changes use the same clock and applied plan.
-  // A memo-only edit does not interrupt playback.
+  // Memo-only edits and inactive loop range edits do not interrupt playback.
+  const appliedRange = loop ? loopRange : null;
   useEffect(() => {
     const p = playRef.current;
     const ctx = actxRef.current;
     if (!p || !ctx || scrubbing.current) return;
     const pos = positionAt(p.plan, p.plan.start + Math.max(0, ctx.currentTime - p.startCtx) / p.plan.secondsPerStep);
     startPlay(pos);
-  }, [project.notes, project.bpm, loop, loopRange, metroOn]);
+  }, [project.notes, project.bpm, loop, appliedRange, metroOn]);
 
   const togglePlay = () => {
     if (playing) stopPlay(false);
