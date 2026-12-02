@@ -9,6 +9,18 @@ type SnapMode = "floor" | "round" | "ceil";
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const EPS = GEOMETRY_EPS;
 
+export function mapChanged<T>(items: T[], map: (value: T) => T): T[] {
+  let next: T[] | undefined;
+  for (let i = 0; i < items.length; i++) {
+    const value = map(items[i]);
+    if (value !== items[i]) (next ??= items.slice())[i] = value;
+  }
+  return next ?? items;
+}
+export function patchItem<T extends object>(item: T, patch: Partial<T>): T {
+  return (Object.keys(patch) as (keyof T)[]).some(key => item[key] !== patch[key])
+    ? { ...item, ...patch } : item;
+}
 export function timeBetween(value: number, lo: number, hi: number, snap: number, mode: SnapMode): number | null {
   if (hi < lo || !Number.isFinite(value)) return null;
   if (!(snap > 0)) return clamp(value, lo, hi);
@@ -55,7 +67,7 @@ export function translateSelected(notes: Note[], ids: string[], time: number, pi
 export function quantizeSelected(notes: Note[], ids: string[], step: number): Note[] {
   if (!(step > 0)) return notes;
   const set = new Set(ids);
-  return notes.map(n => {
+  return mapChanged(notes,n => {
     if (!set.has(n.id) || !validGeometry(n)) return n;
     const start = timeBetween(n.start, 0, TOTAL_STEPS - n.duration, step, "round");
     return start === null || start === n.start ? n : { ...n, start };

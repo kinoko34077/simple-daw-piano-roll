@@ -61,3 +61,20 @@ test('short loop handles remain separately reachable',async({page})=>{
   const a=await start.boundingBox(),b=await end.boundingBox();expect(a.width).toBe(28);expect(b.width).toBe(28);expect(a.x+a.width).toBeLessThanOrEqual(b.x+0.5);
   await end.focus();await page.keyboard.press('ArrowRight');await expect(end).toHaveAttribute('aria-valuenow','4');
 });
+
+test('one delete control is available with cents bar open or dismissed; old note menu is gone',async({page})=>{
+  await open(page,390);
+  await page.mouse.click(100,450);
+  const note=page.locator('[data-note-id]').last();
+  const sheet=page.getByRole('dialog',{name:/^セント調整 /}),del=page.getByRole('button',{name:'選択ノートを削除',exact:true});
+  await expect(sheet).toBeVisible();await expect(del).toHaveCount(1);
+  await expect(sheet.getByRole('button',{name:'選択ノートを削除',exact:true})).toBeVisible();
+  const b=await note.boundingBox();await page.mouse.dblclick(b.x+8,b.y+b.height/2);
+  await expect(page.getByRole('menu',{name:/^ノートメニュー/})).toHaveCount(0);
+  await expect(note).toHaveAttribute('aria-pressed','true');
+  await sheet.getByRole('button',{name:'セント調整を閉じる'}).click();
+  await expect(sheet).not.toBeVisible();await expect(del).toHaveCount(1);
+  await del.click();await expect(page.locator('[data-note-id]')).toHaveCount(24);
+  await page.getByRole('button',{name:'元に戻す',exact:true}).click();
+  await expect(page.locator('[data-note-id]')).toHaveCount(25);
+});
