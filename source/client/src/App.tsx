@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEven
 import type { Project } from "./project";
 import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
-import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, loadView, persistView } from "./view";
+import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, KEY_W, RULER_H, loadView, persistView,
+  beginPinchState, advancePinch, pinchAnchorScroll, type PinchState } from "./view";
 import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry, freqOf } from "./timeline";
 import { useTransport } from "./transport";
@@ -53,8 +54,6 @@ type SelRect = { x0: number; y0: number; x1: number; y1: number };
 
 // ---------- constants ----------
 const ROWS = TOP_MIDI - BOTTOM_MIDI + 1;
-const KEY_W = 44;
-const RULER_H = 22;
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const MEMO_COLORS = ["#FF7EB6", "#FFD166", "#5EEAD4", "#FFFFFF", "#B6F09C"];
 // Cents presets: ONE shared definition for the preset grid AND the
@@ -247,26 +246,8 @@ export function App() {
   const dragRef = useRef<Drag | null>(null);
   const strokeRef = useRef<Stroke | null>(null);
   const pointersRef = useRef(new Map<number, { x: number; y: number }>());
-  const panRef = useRef<{ mx: number; my: number; sl: number; st: number } | null>(null);
-  // Pinch gesture: mode is decided once from the dominant component
-  // (distance change = zoom, midpoint move = pan) and locked for the
-  // whole gesture so it never flaps mid-pinch. Zoom is anchored: the
-  // step/pitch under the midpoint stays under the midpoint.
-  const pinchRef = useRef<{
-    mode: "undecided" | "pan" | "zoom";
-    // Zoom mode lock: decided ONCE, from the ratio of the accumulated
-    // horizontal spread change |Δdx| to the vertical |Δdy| once enough
-    // movement has built up, and never changed again for the rest of
-    // the gesture. One component ≥ ~2× the other → single-axis mode
-    // ("x" / "y", the other axis's zoom held at exactly 0); components
-    // within ~0.5–2× of each other → diagonal pinch = "both" mode,
-    // where each axis zooms by its OWN spread ratio.
-    axis: "x" | "y" | "both" | null;
-    mx0: number; my0: number; dist0: number; dx0: number; dy0: number;
-    cellW0: number; rowH0: number;
-    anchorStep: number; anchorPitch: number;
-    lastMx: number; lastMy: number;
-  } | null>(null);
+  // One session owns both pan and pinch from the second pointer until release.
+  const pinchRef = useRef<PinchState | null>(null);
   // Loop-range edge handles on the ruler: the ONLY way an edge moves is
   // by dragging its handle (or the menu steppers). The ruler drag itself
   // is seek/scrub only — it can never morph into a loop edit.
@@ -294,7 +275,7 @@ export function App() {
   // key; a drag past ~8px becomes a SILENT vertical scroll — the preview
   // is cut the moment the drag is recognised and never restarts while
   // that drag lasts (crossing keys must not blip). Two fingers: the same
-  // pinch/pan state machine as the grid (pinchRef / panRef), so a pinch
+  // pinch/pan state machine as the grid (pinchRef), so a pinch
   // on the keys zooms row height with the pitch under the midpoint
   // anchored, sharing the one rowH state with the grid.
   const keyDragRef = useRef<{ x: number; y: number; st: number; scrolling: boolean } | null>(null);
@@ -377,16 +358,9 @@ export function App() {
     const p = pinchRef.current;
     const sc = scrollRef.current;
     if (!p || p.mode !== "zoom" || !sc) return;
-    const r = sc.getBoundingClientRect();
-    // Re-anchor exactly the axes the locked mode zooms: a single-axis
-    // mode leaves the other axis's scroll untouched (its zoom is
-    // frozen); "both" (diagonal) re-anchors both.
-    if (p.axis === "x" || p.axis === "both") {
-      sc.scrollLeft = p.anchorStep * cellW + KEY_W - (p.lastMx - r.left);
-    }
-    if (p.axis === "y" || p.axis === "both") {
-      sc.scrollTop = (TOP_MIDI + 1 - p.anchorPitch) * rowH + RULER_H - (p.lastMy - r.top);
-    }
+    const change = pinchAnchorScroll(p, cellW, rowH, sc.getBoundingClientRect());
+    if (change.sl !== undefined) sc.scrollLeft = change.sl;
+    if (change.st !== undefined) sc.scrollTop = change.st;
   }, [cellW, rowH]);
 
   // Follow-playhead: keep the playing position inside the viewport.
@@ -814,91 +788,24 @@ export function App() {
   // ---------- shared two-finger pinch/pan (grid AND piano keys) ----------
   // One state machine for both surfaces, so the axis lock behaves
   // identically wherever the pinch starts.
-  const beginPinch = (a: { x: number; y: number }, b: { x: number; y: number }) => {
-    const mx = (a.x + b.x) / 2;
-    const my = (a.y + b.y) / 2;
-    const sl = scrollRef.current?.scrollLeft ?? 0;
-    const st = scrollRef.current?.scrollTop ?? 0;
-    panRef.current = { mx, my, sl, st };
-    // Anchor: the grid position under the midpoint right now. Zoom
-    // keeps this exact step/pitch under the fingers.
-    const rect = scrollRef.current?.getBoundingClientRect();
-    pinchRef.current = {
-      mode: "undecided",
-      axis: null,
-      mx0: mx,
-      my0: my,
-      dist0: Math.hypot(b.x - a.x, b.y - a.y),
-      dx0: Math.abs(b.x - a.x),
-      dy0: Math.abs(b.y - a.y),
-      cellW0: cellW,
-      rowH0: rowH,
-      anchorStep: rect ? (sl + (mx - rect.left) - KEY_W) / cellW : 0,
-      anchorPitch: rect ? TOP_MIDI + 1 - (st + (my - rect.top) - RULER_H) / rowH : 60,
-      lastMx: mx,
-      lastMy: my,
-    };
-  };
-  // Zoom ratio along one axis. With a healthy starting spread the raw
-  // ratio is used; with a tiny starting spread (fingers almost
-  // aligned) a soft baseline keeps the ratio from exploding.
-  const axisScale = (cur: number, start: number) =>
-    start >= 24 ? cur / start : (cur + 40) / (start + 40);
-  const applyPinchMove = (a: { x: number; y: number }, b: { x: number; y: number }) => {
-    const p = pinchRef.current;
-    const pan = panRef.current;
+  const beginPinch = (a: Pt, b: Pt) => {
     const sc = scrollRef.current;
-    if (!p || !pan || !sc) return;
-    const mx = (a.x + b.x) / 2;
-    const my = (a.y + b.y) / 2;
-    p.lastMx = mx;
-    p.lastMy = my;
-    const dx = Math.abs(b.x - a.x);
-    const dy = Math.abs(b.y - a.y);
-    if (p.mode === "undecided") {
-      const dist = Math.hypot(b.x - a.x, b.y - a.y);
-      const distDelta = Math.abs(dist - p.dist0);
-      const midMove = Math.hypot(mx - p.mx0, my - p.my0);
-      if (distDelta < 7 && midMove < 7) return;
-      if (distDelta >= midMove) {
-        // Zoom candidate — but the mode stays UNDECIDED until enough
-        // spread change has accumulated to judge the intent (dominant
-        // component ≥ 12px). Then the ratio decides, once, for the
-        // whole gesture:
-        //   dominant ≥ 2× the other → single-axis (that axis only)
-        //   components within ~0.5–2× → diagonal pinch = BOTH axes,
-        //     each zooming by its own spread ratio
-        // Until the judgement lands, no zoom happens on either axis,
-        // so a horizontal-only or vertical-only intent can never leak
-        // into a both-axes zoom from early noise.
-        const chX = Math.abs(dx - p.dx0);
-        const chY = Math.abs(dy - p.dy0);
-        const dom = Math.max(chX, chY);
-        const sub = Math.min(chX, chY);
-        if (dom < 12) return;
-        p.mode = "zoom";
-        p.axis = dom >= sub * 2 ? (chX >= chY ? "x" : "y") : "both";
-      } else {
-        p.mode = "pan";
-      }
+    pinchRef.current = beginPinchState(a, b, {
+      sl: sc?.scrollLeft ?? 0, st: sc?.scrollTop ?? 0, cellW, rowH,
+    }, sc?.getBoundingClientRect());
+  };
+  const applyPinchMove = (a: Pt, b: Pt) => {
+    const p = pinchRef.current, sc = scrollRef.current;
+    if (!p || !sc) return;
+    const change = advancePinch(p, a, b);
+    if (!change) return;
+    if (change.kind === "pan") {
+      sc.scrollLeft = change.sl;
+      sc.scrollTop = change.st;
+    } else {
+      if (change.cellW !== undefined) setCellW(change.cellW);
+      if (change.rowH !== undefined) setRowH(change.rowH);
     }
-    if (p.mode === "zoom") {
-      // Locked mode only: in a single-axis mode the other axis's
-      // setter is never called, so its zoom stays exactly where the
-      // gesture started. In "both" (diagonal) mode each axis zooms by
-      // its OWN spread ratio — neither drags the other along.
-      if (p.axis === "x" || p.axis === "both") {
-        setCellW(clamp(p.cellW0 * axisScale(dx, p.dx0), CELL_MIN, CELL_MAX));
-      }
-      if (p.axis === "y" || p.axis === "both") {
-        setRowH(clamp(p.rowH0 * axisScale(dy, p.dy0), ROW_MIN, ROW_MAX));
-      }
-      return; // scroll correction happens in the anchor effect
-    }
-    // pan: midpoint movement scrolls both directions (this is a pan,
-    // not a zoom — neither scale changes)
-    sc.scrollLeft = pan.sl - (mx - pan.mx);
-    sc.scrollTop = pan.st - (my - pan.my);
   };
 
   // A browser emits one pointermove per finger, even for one physical
@@ -960,7 +867,6 @@ export function App() {
     points.delete(id);
     if (pair?.includes(id)) {
       pinchPairRef.current = null;
-      panRef.current = null;
       pinchRef.current = null;
       suppressRollRef.current = points.size > 0;
     }
@@ -1187,7 +1093,7 @@ export function App() {
       autoScrollRef.current = null;
       const sc = scrollRef.current;
       const lp = lastPointerRef.current;
-      if (!sc || !lp || !dragRef.current || panRef.current) return;
+      if (!sc || !lp || !dragRef.current || pinchRef.current) return;
       const r = sc.getBoundingClientRect();
       const leftEdge = r.left + KEY_W;
       const topEdge = r.top + RULER_H;
@@ -1299,7 +1205,6 @@ export function App() {
       pointersRef.current.clear();
       pinchPairRef.current = null;
       pinchRef.current = null;
-      panRef.current = null;
       suppressRollRef.current = false;
     } else {
       endRollPointer(id);
