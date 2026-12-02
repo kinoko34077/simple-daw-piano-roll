@@ -3,6 +3,8 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import type { Project } from "./project";
 import { api } from "./api";
 import { encodeMidi } from "./midi";
+import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS } from "./timeline";
+import { makePlan, positionAt, eventsIn, envelopeTimes, type Plan } from "./playback";
 import {
   IconCheck,
   IconChevronDown,
@@ -53,10 +55,6 @@ type SelRect = { x0: number; y0: number; x1: number; y1: number };
 const TOP_MIDI = 119; // B8
 const BOTTOM_MIDI = 0; // C-1
 const ROWS = TOP_MIDI - BOTTOM_MIDI + 1;
-const TOTAL_BARS = 8;
-const BEATS_PER_BAR = 4;
-const STEPS_PER_BEAT = 4;
-const TOTAL_STEPS = TOTAL_BARS * BEATS_PER_BAR * STEPS_PER_BEAT; // 128
 const KEY_W = 44;
 const RULER_H = 22;
 const CELL_MIN = 6;
@@ -266,7 +264,6 @@ export function App() {
   const [volume, setVolume] = useState(0.7);
   const [playStep, setPlayStep] = useState(0);
   const playStepRef = useRef(0);
-  const metroOnRef = useRef(metroOn);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -334,8 +331,6 @@ export function App() {
   // Fingers left over from a finished key pinch stay inert until lifted.
   const keyDeadRef = useRef(new Set<number>());
   const scrollSaveTimerRef = useRef<number | null>(null);
-  const seekTimerRef = useRef<number | null>(null);
-  const seekingRef = useRef(false);
 
   projectRef.current = project;
 
@@ -349,9 +344,9 @@ export function App() {
   const voiceRef = useRef<{ osc: OscillatorNode; gain: GainNode } | null>(null);
   const playRef = useRef<{
     startCtx: number;
-    startStep: number;
-    secPerStep: number;
-    absScheduled: number;
+    plan: Plan;
+    scheduled: number;
+    resumeAt: number;
     timer: number;
     raf: number;
   } | null>(null);
@@ -381,15 +376,16 @@ export function App() {
     osc.type = "sawtooth";
     osc.frequency.value = freqOf(midi, cents);
     const g = ctx.createGain();
+    const { attack, release } = envelopeTimes(dur);
     g.gain.setValueAtTime(0.0001, when);
-    g.gain.exponentialRampToValueAtTime(Math.max(0.001, vol), when + 0.008);
-    g.gain.setValueAtTime(Math.max(0.001, vol), Math.max(when + 0.008, when + dur - 0.06));
+    g.gain.exponentialRampToValueAtTime(Math.max(0.001, vol), when + attack);
+    g.gain.setValueAtTime(Math.max(0.001, vol), when + dur - release);
     g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
     osc.connect(g).connect(master);
     osc.start(when);
-    osc.stop(when + dur + 0.05);
+    osc.stop(when + dur);
     activeOscRef.current.add(osc);
-    osc.onended = () => activeOscRef.current.delete(osc);
+    osc.onended = () => { activeOscRef.current.delete(osc); osc.disconnect(); g.disconnect(); };
   };
 
   // Metronome click: a short square blip, deliberately NOT the saw
@@ -411,6 +407,8 @@ export function App() {
     osc.connect(g).connect(master);
     osc.start(when);
     osc.stop(when + 0.06);
+    activeOscRef.current.add(osc);
+    osc.onended = () => { activeOscRef.current.delete(osc); osc.disconnect(); g.disconnect(); };
   };
 
   const stopPreview = () => {
@@ -526,23 +524,26 @@ export function App() {
   );
 
   // ---------- playback ----------
-  const stopPlay = (reset: boolean) => {
+  const silenceScheduled = () => {
+    for (const o of activeOscRef.current) {
+      try { o.stop(); } catch { /* already stopped */ }
+    }
+    activeOscRef.current.clear();
+  };
+  const cancelPlayback = () => {
     const p = playRef.current;
+    playRef.current = null;
     if (p) {
       window.clearInterval(p.timer);
       cancelAnimationFrame(p.raf);
-      playRef.current = null;
     }
-    if (seekTimerRef.current) {
-      window.clearTimeout(seekTimerRef.current);
-      seekTimerRef.current = null;
-    }
-    seekingRef.current = false;
+    silenceScheduled();
+  };
+  const stopPlay = (reset: boolean) => {
+    cancelPlayback();
     stopPreview();
-    activeOscRef.current.forEach((o) => {
-      try { o.stop(); } catch { /* already stopped */ }
-    });
-    activeOscRef.current.clear();
+    stopScrubAudition();
+    rulerRef.current = null;
     setPlaying(false);
     if (reset) {
       playStepRef.current = 0;
@@ -550,111 +551,91 @@ export function App() {
     }
   };
 
-  const startPlay = (fromStep: number) => {
+  const startPlay = (fromStep: number, lead = 0.02) => {
     const ctx = ensureAudio();
     void ctx.resume();
-    stopPlay(false);
-    const secPerStep = 60 / project.bpm / STEPS_PER_BEAT;
-    const notesSnapshot = project.notes;
+    cancelPlayback();
+    const plan = makePlan(projectRef.current, loop, loopRange, fromStep, metroOn);
     const state = {
-      startCtx: ctx.currentTime + 0.08,
-      startStep: fromStep,
-      secPerStep,
-      absScheduled: fromStep,
+      startCtx: ctx.currentTime + lead,
+      plan,
+      scheduled: plan.start,
+      resumeAt: plan.start,
       timer: 0,
       raf: 0,
     };
     playRef.current = state;
+    playStepRef.current = plan.start;
+    setPlayStep(plan.start);
+    const absoluteNow = () => plan.start + Math.max(0, ctx.currentTime - state.startCtx) / plan.secondsPerStep;
 
     const schedule = () => {
-      const cur = playRef.current;
-      if (!cur) return;
-      const horizon = cur.startStep + (ctx.currentTime + 0.18 - cur.startCtx) / cur.secPerStep;
-      const end = loop ? horizon : Math.min(horizon, TOTAL_STEPS);
-      let cursor = cur.absScheduled;
-      while (cursor < end) {
-        const base = Math.floor(cursor / TOTAL_STEPS) * TOTAL_STEPS;
-        const chunkEnd = Math.min(end, base + TOTAL_STEPS);
-        for (const n of notesSnapshot) {
-          if (loop && loopRange && (n.start < loopRange.start || n.start >= loopRange.end)) continue;
-          let occ = base + n.start;
-          if (occ < cursor) occ += TOTAL_STEPS;
-          if (occ >= cursor && occ < chunkEnd) {
-            const when = cur.startCtx + (occ - cur.startStep) * cur.secPerStep;
-            if (when >= ctx.currentTime - 0.05) {
-              tone(n.midi, n.cents, when, Math.max(0.08, n.duration * cur.secPerStep), 0.42);
-            }
-          }
-        }
-        if (metroOnRef.current) {
-          // one click per beat inside this chunk; bar starts accented
-          for (
-            let bs = Math.ceil(cursor / STEPS_PER_BEAT) * STEPS_PER_BEAT;
-            bs < chunkEnd;
-            bs += STEPS_PER_BEAT
-          ) {
-            const when = cur.startCtx + (bs - cur.startStep) * cur.secPerStep;
-            if (when >= ctx.currentTime - 0.05) {
-              metroClick(bs % (STEPS_PER_BEAT * BEATS_PER_BAR) === 0, when);
-            }
-          }
-        }
-        cursor = chunkEnd;
+      if (playRef.current !== state) return;
+      const now = absoluteNow();
+      if (!plan.loop && now >= plan.range.end) { stopPlay(true); return; }
+      // Do not replay missed history after a suspended/backgrounded tab.
+      if (state.scheduled < now - 0.05 / plan.secondsPerStep) {
+        silenceScheduled();
+        state.scheduled = now;
+        state.resumeAt = now;
       }
-      cur.absScheduled = end;
+      const horizon = plan.start + (ctx.currentTime + 0.18 - state.startCtx) / plan.secondsPerStep;
+      if (horizon <= state.scheduled) return;
+      for (const event of eventsIn(plan, state.scheduled, horizon, state.resumeAt)) {
+        const when = state.startCtx + (event.at - plan.start) * plan.secondsPerStep;
+        if (event.kind === "click") {
+          if (when >= ctx.currentTime - 0.01) metroClick(event.accent, Math.max(when, ctx.currentTime));
+        } else {
+          const until = state.startCtx + (event.end - plan.start) * plan.secondsPerStep;
+          const start = Math.max(when, ctx.currentTime);
+          if (until > start) tone(event.midi, event.cents, start, until - start, 0.42);
+        }
+      }
+      state.scheduled = horizon;
     };
 
     const tick = () => {
-      const cur = playRef.current;
-      if (!cur) return;
-      let s = cur.startStep + (ctx.currentTime - cur.startCtx) / cur.secPerStep;
-      if (s < cur.startStep) s = cur.startStep;
-      if (loop && loopRange && s >= loopRange.end) {
-        startPlay(loopRange.start);
-        return;
-      }
-      if (loop) {
-        s = s % TOTAL_STEPS;
-      } else if (s >= TOTAL_STEPS) {
-        stopPlay(true);
-        return;
-      }
-      if (!seekingRef.current) {
-        playStepRef.current = s;
-        setPlayStep(s);
-      }
-      cur.raf = requestAnimationFrame(tick);
+      if (playRef.current !== state) return;
+      const now = absoluteNow();
+      if (!plan.loop && now >= plan.range.end) { stopPlay(true); return; }
+      const pos = positionAt(plan, now);
+      playStepRef.current = pos;
+      setPlayStep(pos);
+      state.raf = requestAnimationFrame(tick);
     };
-
     schedule();
     state.timer = window.setInterval(schedule, 25);
     state.raf = requestAnimationFrame(tick);
     setPlaying(true);
   };
 
+  // All playback-affecting changes use the same clock and applied plan.
+  // A memo-only edit does not interrupt playback.
+  useEffect(() => {
+    const p = playRef.current;
+    const ctx = actxRef.current;
+    if (!p || !ctx || rulerRef.current?.scrubbing) return;
+    const pos = positionAt(p.plan, p.plan.start + Math.max(0, ctx.currentTime - p.startCtx) / p.plan.secondsPerStep);
+    startPlay(pos);
+  }, [project.notes, project.bpm, loop, loopRange, metroOn]);
+
   const togglePlay = () => {
     if (playing) stopPlay(false);
-    else startPlay(playStepRef.current >= TOTAL_STEPS - 0.01 ? 0 : playStepRef.current);
+    else startPlay(playStepRef.current);
   };
 
-  // Seek bar / ruler scrub: move the playhead; while playing, restart from
-  // the new position once the scrub settles (debounced).
   const seekTo = (s: number) => {
     const v = clamp(s, 0, TOTAL_STEPS);
     playStepRef.current = v;
     setPlayStep(v);
-    if (playing) {
-      seekingRef.current = true;
-      if (seekTimerRef.current) window.clearTimeout(seekTimerRef.current);
-      seekTimerRef.current = window.setTimeout(() => {
-        seekTimerRef.current = null;
-        seekingRef.current = false;
-        startPlay(v);
-      }, 160);
-    }
+  };
+  const finishScrub = () => {
+    if (!rulerRef.current?.scrubbing) return;
+    rulerRef.current = null;
+    stopScrubAudition();
+    if (playing) startPlay(playStepRef.current);
   };
 
-  // stop playback when component unmounts
   useEffect(() => () => stopPlay(true), []);
   useEffect(() => () => stopAutoScroll(), []);
 
@@ -717,10 +698,8 @@ export function App() {
     persistView({ cellW, rowH });
   }, [cellW, rowH]);
 
-  // Persist the metronome state and keep the playback scheduler's ref
-  // in sync (toggling mid-playback takes effect on the next chunk).
+  // Persist the metronome state; playback applies it in the shared plan.
   useEffect(() => {
-    metroOnRef.current = metroOn;
     persistView({ metro: metroOn });
   }, [metroOn]);
 
@@ -1167,8 +1146,8 @@ export function App() {
   // from a hidden gesture: one bar starting at the playhead's bar. The
   // edges are then adjusted with the ruler handles or menu steppers.
   const createLoopAtPlayhead = () => {
-    const start = clamp(Math.floor(playStepRef.current / 16) * 16, 0, TOTAL_STEPS - 16);
-    setLoopRange({ start, end: start + 16 });
+    const start = clamp(Math.floor(playStepRef.current / STEPS_PER_BAR) * STEPS_PER_BAR, 0, TOTAL_STEPS - STEPS_PER_BAR);
+    setLoopRange({ start, end: start + STEPS_PER_BAR });
     setLoop(true);
   };
 
@@ -2483,6 +2462,7 @@ export function App() {
                 // timer here: no matter how long or how far this drag
                 // lasts, it can never turn into a loop-range edit.
                 rulerRef.current = { scrubbing: true };
+                if (playing) cancelPlayback();
                 seekTo(step);
                 updateScrubAudition(step);
               }}
@@ -2493,14 +2473,8 @@ export function App() {
                 seekTo(step);
                 updateScrubAudition(step);
               }}
-              onPointerUp={() => {
-                rulerRef.current = null;
-                stopScrubAudition();
-              }}
-              onPointerCancel={() => {
-                rulerRef.current = null;
-                stopScrubAudition();
-              }}
+              onPointerUp={finishScrub}
+              onPointerCancel={finishScrub}
               onDoubleClick={() => zoomToFit()}
             >
               {Array.from({ length: TOTAL_BARS }, (_, b) => (
