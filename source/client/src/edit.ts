@@ -1,15 +1,14 @@
 import type { Project } from "./project";
-import { TOTAL_STEPS, STEPS_PER_BEAT } from "./timeline";
+import { TOTAL_STEPS, STEPS_PER_BEAT, STEPS_PER_BAR, TOP_MIDI, BOTTOM_MIDI, GEOMETRY_EPS } from "./timeline";
+export { TOP_MIDI, BOTTOM_MIDI } from "./timeline";
 
-export const BOTTOM_MIDI = 0;
-export const TOP_MIDI = 119;
 export const MIN_DURATION = STEPS_PER_BEAT / 480; // one MIDI tick; not a snap grid
 export const FREE_NUDGE = 0.25;
 export type Note = Project["notes"][number];
 type Geometry = Pick<Note, "midi" | "start" | "duration">;
 type SnapMode = "floor" | "round" | "ceil";
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-const EPS = 1e-9;
+const EPS = GEOMETRY_EPS;
 
 export function timeBetween(value: number, lo: number, hi: number, snap: number, mode: SnapMode): number | null {
   if (hi < lo || !Number.isFinite(value)) return null;
@@ -72,3 +71,25 @@ export function fitCopies<T extends Geometry>(items: T[], anchor: number, snap: 
   if (start === null) return null;
   return items.map(n => ({ ...n, start: start + (n.start - first) }));
 }
+
+// Quantize / snap intervals, labelled exactly as FL Studio's Piano
+// roll snap menu (English kept as-is). step = the snap interval in
+// 16th-step units (1 beat = 4 steps, 1 bar = 16 steps). "(none)" is
+// index 0 and means the magnet is OFF (no snapping at all); any other
+// item means the magnet is ON at that interval. There is no second
+// division control anywhere — this list, chosen at the magnet button, is
+// the single source.
+export const SNAP_ITEMS = [
+  { label: "(none)", step: 0 },
+  { label: "Step", step: 1 },
+  { label: "1/6 step", step: 1 / 6 },
+  { label: "1/4 step", step: 0.25 },
+  { label: "1/3 step", step: 1 / 3 },
+  { label: "1/2 step", step: 0.5 },
+  { label: "1/6 beat", step: STEPS_PER_BEAT / 6 },
+  { label: "1/4 beat", step: STEPS_PER_BEAT / 4 },
+  { label: "1/3 beat", step: STEPS_PER_BEAT / 3 },
+  { label: "1/2 beat", step: STEPS_PER_BEAT / 2 },
+  { label: "Beat", step: STEPS_PER_BEAT },
+  { label: "Bar", step: STEPS_PER_BAR },
+] as const;

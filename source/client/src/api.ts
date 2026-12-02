@@ -20,3 +20,13 @@ export const api = {
     return { ok: true as const, updatedAt };
   },
 };
+
+export function readStoredRaw(): string | null {
+  try { return localStorage.getItem(PROJECT_STORAGE_KEY); } catch { return null; }
+}
+export function downloadProjectBackup(raw: string) {
+  const url = URL.createObjectURL(new Blob([raw], { type: "application/json" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = "pianoroll-backup.json"; a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}

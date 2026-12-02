@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type { Project } from "./project";
-import { api } from "./api";
+import { api, readStoredRaw, downloadProjectBackup } from "./api";
+import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, loadView, persistView } from "./view";
 import { encodeMidi } from "./midi";
-import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS } from "./timeline";
+import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX } from "./timeline";
 import { makePlan, positionAt, eventsIn, envelopeTimes, type Plan } from "./playback";
-import { TOP_MIDI, BOTTOM_MIDI, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, type Note } from "./edit";
+import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, type Note } from "./edit";
 import {
   IconCheck,
   IconChevronDown,
@@ -55,31 +56,6 @@ type SelRect = { x0: number; y0: number; x1: number; y1: number };
 const ROWS = TOP_MIDI - BOTTOM_MIDI + 1;
 const KEY_W = 44;
 const RULER_H = 22;
-const CELL_MIN = 6;
-const CELL_MAX = 48;
-const ROW_MIN = 10;
-const ROW_MAX = 40;
-// Quantize / snap intervals, labelled exactly as FL Studio's Piano
-// roll snap menu (English kept as-is). step = the snap interval in
-// 16th-step units (1 beat = 4 steps, 1 bar = 16 steps). "(none)" is
-// index 0 and means the magnet is OFF (no snapping at all); any other
-// item means the magnet is ON at that interval. There is no second
-// division control anywhere — this list, chosen at the magnet button, is
-// the single source.
-const SNAP_ITEMS = [
-  { label: "(none)", step: 0 },
-  { label: "Step", step: 1 },
-  { label: "1/6 step", step: 1 / 6 },
-  { label: "1/4 step", step: 0.25 },
-  { label: "1/3 step", step: 1 / 3 },
-  { label: "1/2 step", step: 0.5 },
-  { label: "1/6 beat", step: 4 / 6 },
-  { label: "1/4 beat", step: 1 },
-  { label: "1/3 beat", step: 4 / 3 },
-  { label: "1/2 beat", step: 2 },
-  { label: "Beat", step: 4 },
-  { label: "Bar", step: 16 },
-] as const;
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const MEMO_COLORS = ["#FF7EB6", "#FFD166", "#5EEAD4", "#FFFFFF", "#B6F09C"];
 // Cents presets: ONE shared definition for the preset grid AND the
@@ -126,23 +102,6 @@ const centColor = (cents: number): string => {
 const LONG_PRESS_MS = 450;
 const MOVE_THRESHOLD = 10; // px before a press counts as a drag (cancels long-press)
 const EDGE_PX = 56; // edge auto-scroll zone (px from the viewport edge) during drags
-const VIEW_LS_KEY = "jianyi-daw-pianororu:view";
-
-type ViewState = { cellW?: number; rowH?: number; sl?: number; st?: number; metro?: boolean; paletteMin?: boolean };
-const loadView = (): ViewState | null => {
-  try {
-    const raw = localStorage.getItem(VIEW_LS_KEY);
-    return raw ? (JSON.parse(raw) as ViewState) : null;
-  } catch {
-    return null;
-  }
-};
-const persistView = (patch: ViewState) => {
-  try {
-    localStorage.setItem(VIEW_LS_KEY, JSON.stringify({ ...(loadView() ?? {}), ...patch }));
-  } catch { /* storage unavailable */ }
-};
-
 const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const noteName = (midi: number) => `${NOTE_NAMES[midi % 12] ?? "?"}${Math.floor(midi / 12) - 1}`;
@@ -178,17 +137,19 @@ export function App() {
   const query = useQuery({ queryKey: ["project"], queryFn: () => api.getProject({}) });
   const [project, setProject] = useState<Project>({ bpm: 120, notes: [], strokes: [], texts: [] });
   const loadedRef = useRef(false);
+  const [initialView] = useState(loadView);
+  const [viewSaveFailed, setViewSaveFailed] = useState(false);
 
   const [tool, setTool] = useState<Tool>("note");
   const [memoColor, setMemoColor] = useState<string>(MEMO_COLORS[0] ?? "#FF7EB6");
-  const [snapIdx, setSnapIdx] = useState(1); // SNAP_ITEMS index; default "Step"
+  const [snapIdx, setSnapIdx] = useState(initialView.snapIdx ?? 1); // SNAP_ITEMS index; default "Step"
   const snapOn = snapIdx > 0; // "(none)" selected = magnet off
-  const [cellW, setCellW] = useState(() => clamp(loadView()?.cellW ?? 18, CELL_MIN, CELL_MAX));
-  const [rowH, setRowH] = useState(() => clamp(loadView()?.rowH ?? 20, ROW_MIN, ROW_MAX));
-  const [followPlay, setFollowPlay] = useState(false);
-  const [showLabels, setShowLabels] = useState(true);
-  const [loopRange, setLoopRange] = useState<{ start: number; end: number } | null>(null);
-  const [scrubAudition, setScrubAudition] = useState(true);
+  const [cellW, setCellW] = useState(initialView.cellW ?? 18);
+  const [rowH, setRowH] = useState(initialView.rowH ?? 20);
+  const [followPlay, setFollowPlay] = useState(initialView.followPlay ?? false);
+  const [showLabels, setShowLabels] = useState(initialView.showLabels ?? true);
+  const [loopRange, setLoopRange] = useState<{ start: number; end: number } | null>(initialView.loopRange ?? null);
+  const [scrubAudition, setScrubAudition] = useState(initialView.scrubAudition ?? true);
   const [scrubIds, setScrubIds] = useState<string[]>([]);
   const [bpmOpen, setBpmOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -201,7 +162,7 @@ export function App() {
   const [selRect, setSelRect] = useState<SelRect | null>(null);
   const [noteMenuId, setNoteMenuId] = useState<string | null>(null);
   const [hasClipboard, setHasClipboard] = useState(false);
-  const [showMemos, setShowMemos] = useState(true);
+  const [showMemos, setShowMemos] = useState(initialView.showMemos ?? true);
   const [dragTip, setDragTip] = useState<{ x: number; y: number; text: string } | null>(null);
   const [histState, setHistState] = useState({ canUndo: false, canRedo: false });
   const [rollReady, setRollReady] = useState(false);
@@ -243,10 +204,10 @@ export function App() {
   const magnetGestureRef = useRef(false);
   const magnetSuppressClickRef = useRef(0);
   // Metronome on/off (persisted with the view state).
-  const [metroOn, setMetroOn] = useState(() => loadView()?.metro ?? false);
+  const [metroOn, setMetroOn] = useState(initialView.metro ?? false);
   // Pen colour palette panel (floating over the roll's top-right):
   // minimised to just the palette button, or expanded to the swatches.
-  const [paletteMin, setPaletteMin] = useState(() => loadView()?.paletteMin ?? false);
+  const [paletteMin, setPaletteMin] = useState(initialView.paletteMin ?? false);
   // Long-press tooltip (shared by icon-only controls): holding a
   // button still for ~0.5s shows its name + one-liner near it;
   // releasing hides it and suppresses that press's click.
@@ -256,8 +217,8 @@ export function App() {
   const tipSuppressRef = useRef<{ key: string; t: number } | null>(null);
 
   const [playing, setPlaying] = useState(false);
-  const [loop, setLoop] = useState(true);
-  const [volume, setVolume] = useState(0.7);
+  const [loop, setLoop] = useState(initialView.loop ?? true);
+  const [volume, setVolume] = useState(initialView.volume ?? 0.7);
   const [playStep, setPlayStep] = useState(0);
   const playStepRef = useRef(0);
 
@@ -689,26 +650,25 @@ export function App() {
     return () => window.clearTimeout(t);
   }, [project]);
 
-  // Persist zoom so the working view survives reloads (UX-08 context).
   useEffect(() => {
-    persistView({ cellW, rowH });
-  }, [cellW, rowH]);
-
-  // Persist the metronome state; playback applies it in the shared plan.
+    setViewSaveFailed(!persistView({ cellW, rowH, metro: metroOn, paletteMin, snapIdx, followPlay,
+      showLabels, scrubAudition, showMemos, loop, loopRange, volume }));
+  }, [cellW, rowH, metroOn, paletteMin, snapIdx, followPlay, showLabels, scrubAudition, showMemos, loop, loopRange, volume]);
   useEffect(() => {
-    persistView({ metro: metroOn });
-  }, [metroOn]);
-
-  useEffect(() => {
-    persistView({ paletteMin });
-  }, [paletteMin]);
+    const flushScroll = () => { const sc = scrollRef.current; if (sc) persistView({ sl: sc.scrollLeft, st: sc.scrollTop }); };
+    window.addEventListener("pagehide", flushScroll);
+    return () => {
+      window.removeEventListener("pagehide", flushScroll);
+      if (scrollSaveTimerRef.current !== null) window.clearTimeout(scrollSaveTimerRef.current);
+    };
+  }, []);
 
   // Restore the saved scroll position once the roll is mounted. With
   // no saved position, open on the usual working area (around middle
   // C, C4) — never at the very bottom of the now C-1…B8 range.
   useEffect(() => {
     if (!rollReady) return;
-    const v = loadView();
+    const v = initialView;
     const sc = scrollRef.current;
     if (!sc) return;
     sc.scrollLeft = v?.sl ?? 0;
@@ -791,7 +751,7 @@ export function App() {
     scrollSaveTimerRef.current = window.setTimeout(() => {
       scrollSaveTimerRef.current = null;
       const sc = scrollRef.current;
-      if (sc) persistView({ sl: sc.scrollLeft, st: sc.scrollTop });
+      if (sc) setViewSaveFailed(!persistView({ sl: sc.scrollLeft, st: sc.scrollTop }));
     }, 150);
   };
   const selectedNote = project.notes.find((n) => n.id === primaryId) ?? null;
@@ -1835,6 +1795,8 @@ export function App() {
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-[var(--bg)] px-4 text-center">
         <p className="text-sm text-[var(--text)]">読み込みに失敗しました。</p>
+        <p className="text-xs text-[var(--dim)]">保存データは変更していません。範囲外・破損データはバックアップして保全してください。</p>
+        {readStoredRaw() !== null && <button type="button" onClick={() => { const raw = readStoredRaw(); if (raw !== null) downloadProjectBackup(raw); }} className="rounded-lg bg-[var(--surface2)] px-4 py-2 text-sm">保存データをバックアップ</button>}
         <button
           type="button"
           onClick={() => void query.refetch()}
@@ -2067,24 +2029,25 @@ export function App() {
             >
               <p className="mb-2 text-xs font-bold text-[var(--dim)]">BPM(テンポ)</p>
               <div className="flex items-center gap-2">
-                <button type="button" aria-label="BPMを下げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm - 1, 40, 240) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconMinus size={16} /></button>
+                <button type="button" aria-label="BPMを下げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm - 1, BPM_MIN, BPM_MAX) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconMinus size={16} /></button>
                 <input
                   aria-label="BPM"
                   type="number"
-                  min={40}
-                  max={240}
+                  step="any"
+                  min={BPM_MIN}
+                  max={BPM_MAX}
                   value={project.bpm}
-                  onChange={(e) => setProject((p) => ({ ...p, bpm: clamp(Number(e.target.value) || 120, 40, 240) }))}
+                  onChange={(e) => setProject((p) => ({ ...p, bpm: clamp(Number(e.target.value) || 120, BPM_MIN, BPM_MAX) }))}
                   className="w-16 rounded-md bg-[var(--surface)] px-1 py-1.5 text-center font-mono text-[var(--text)]"
                 />
-                <button type="button" aria-label="BPMを上げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm + 1, 40, 240) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconPlus size={16} /></button>
+                <button type="button" aria-label="BPMを上げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm + 1, BPM_MIN, BPM_MAX) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconPlus size={16} /></button>
                 <button type="button" aria-label="BPM調整を閉じる" onClick={() => setBpmOpen(false)} className="ml-auto flex h-8 w-8 items-center justify-center rounded-md bg-[var(--surface)] text-[var(--dim)]"><IconX size={15} /></button>
               </div>
               <input
                 aria-label="BPMスライダー"
                 type="range"
-                min={40}
-                max={240}
+                min={BPM_MIN}
+                max={BPM_MAX}
                 value={project.bpm}
                 onChange={(e) => setProject((p) => ({ ...p, bpm: Number(e.target.value) }))}
                 className="mt-2 w-full"
@@ -2355,7 +2318,7 @@ export function App() {
             </div>
 
             <p className="mt-3 text-xs text-[var(--dim)]">
-              ノート {project.notes.length} 件 / メモ {project.strokes.length + project.texts.length} 件 ・ {saveState}
+              ノート {project.notes.length} 件 / メモ {project.strokes.length + project.texts.length} 件 ・ {saveState}{viewSaveFailed ? " / 表示設定の保存失敗" : ""}
             </p>
 
             <div className="mt-3 flex gap-2 border-t border-[var(--border)] pt-3">
@@ -3225,7 +3188,6 @@ export function App() {
             <input
               aria-label="テキストメモ内容"
               type="text"
-              maxLength={300}
               value={selectedText.text}
               placeholder="メモの文字を入力"
               onChange={(e) => updateText(selectedText.id, { text: e.target.value })}
