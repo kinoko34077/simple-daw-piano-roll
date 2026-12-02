@@ -1,9 +1,9 @@
 // Static per-note pitch offsets encoded using MPE-style MIDI 1.0 channels.
 // A single SMF track does not imply a single MIDI channel.
 import type { Project } from "./project";
-import { STEPS_PER_BEAT } from "./timeline";
+import { STEPS_PER_BEAT, MIDI_TICKS_PER_BEAT } from "./timeline";
 
-const TPQ = 480;
+const TPQ = MIDI_TICKS_PER_BEAT;
 const TICKS_PER_STEP = TPQ / STEPS_PER_BEAT;
 const MEMBERS = Array.from({ length: 15 }, (_, i) => i + 1); // zero-based channels 1..15
 const BEND_RANGE = 200; // cents, explicitly configured with RPN 0

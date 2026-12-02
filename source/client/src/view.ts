@@ -1,4 +1,4 @@
-import { TOTAL_STEPS, TOP_MIDI } from "./timeline";
+import { TOTAL_STEPS, TOP_MIDI, BOTTOM_MIDI, STEPS_PER_BEAT } from "./timeline";
 import { SNAP_ITEMS } from "./edit";
 import type { Range } from "./playback";
 
@@ -115,4 +115,24 @@ export function pinchAnchorScroll(p: PinchState, cellW: number, rowH: number, re
   if (p.axis === "x" || p.axis === "both") result.sl = p.anchorStep * cellW + KEY_W - (p.lastMx - rect.left);
   if (p.axis === "y" || p.axis === "both") result.st = (TOP_MIDI + 1 - p.anchorPitch) * rowH + RULER_H - (p.lastMy - rect.top);
   return result;
+}
+
+export function gridPosition(x: number, y: number, cellW: number, rowH: number) {
+  const stepFloat = x / cellW;
+  return {
+    x, y, stepFloat,
+    pitchFloat: TOP_MIDI + 1 - y / rowH,
+    midi: clamp(TOP_MIDI - Math.floor(y / rowH), BOTTOM_MIDI, TOP_MIDI),
+    beats: stepFloat / STEPS_PER_BEAT,
+  };
+}
+// Memos store beats and fractional MIDI pitch, not screen pixels.
+export function memoPoint(pt: Point, cellW: number, rowH: number) {
+  return { x: pt.x * STEPS_PER_BEAT * cellW, y: (TOP_MIDI + 1 - pt.y) * rowH };
+}
+export function strokePolyline(points: readonly Point[], cellW: number, rowH: number): string {
+  return points.map(pt => {
+    const p = memoPoint(pt, cellW, rowH);
+    return `${Math.max(0, p.x)},${p.y}`;
+  }).join(" ");
 }
