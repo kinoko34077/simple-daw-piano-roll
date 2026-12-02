@@ -103,7 +103,7 @@ async function touchFixture(browser,fixture) {
   const context=await browser.newContext({viewport:{width:390,height:844},hasTouch:true,isMobile:true});
   const page=await context.newPage();
   await page.addInitScript(({key,fixture})=>{
-    if (!localStorage.getItem(key)) localStorage.setItem(key,JSON.stringify({updatedAt:null,project:{bpm:120,notes:[{id:'anchor',midi:60,start:4,duration:4,cents:33}],texts:[],strokes:[]}}));
+    if (!localStorage.getItem(key)) localStorage.setItem(key,JSON.stringify({updatedAt:null,project:{bpm:120,notes:fixture.notes ?? [{id:'anchor',midi:60,start:4,duration:4,cents:33}],texts:[],strokes:[]}}));
     if (!localStorage.getItem('jianyi-daw-pianororu:view')) localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:18,rowH:20,sl:fixture.sl,st:800,snapIdx:1}));
   },{key,fixture});
   await open(page);
@@ -196,18 +196,20 @@ test('V04 selection drag autoscrolls left/up and right/down without editing note
     expect(await get()).toEqual([{id:'anchor',midi:60,start:4,duration:4,cents:33}]);
   }finally{await context.close();}
 });
-test('V07 stationary hold changes note tool into range selection, then group moves',async({browser})=>{
-  const {context,page,send,get,anchor}=await touchFixture(browser,{sl:0});
+test('V07 stationary hold selects two notes, then moves the group without changing intervals',async({browser})=>{
+  const fixture=[{id:'anchor',midi:60,start:4,duration:4,cents:33},{id:'second',midi:61,start:7,duration:2,cents:-25}];
+  const {context,page,send,get,anchor}=await touchFixture(browser,{sl:0,notes:fixture});
   try{
-    const b=await anchor.boundingBox(),a={id:1,x:Math.round(b.x-20),y:Math.round(b.y-10)};
+    const b=await anchor.boundingBox(),a={id:1,x:Math.round(b.x-20),y:Math.round(b.y-30)};
     await send('touchStart',[a]);await page.waitForTimeout(550);
-    await send('touchMove',[{...a,x:Math.round(b.x+b.width+10),y:Math.round(b.y+b.height+8)}]);
+    await send('touchMove',[{...a,x:Math.round(b.x+b.width+40),y:Math.round(b.y+b.height+8)}]);
     await send('touchEnd',[]);
     await expect(anchor).toHaveAttribute('aria-pressed','true');
-    expect(await get()).toHaveLength(1);
+    await expect(page.locator('[data-note-id="second"]')).toHaveAttribute('aria-pressed','true');
+    expect(await get()).toEqual(fixture);
     const now=await anchor.boundingBox(),p={id:2,x:Math.round(now.x+10),y:Math.round(now.y+8)};
     await send('touchStart',[p]);await send('touchMove',[{...p,x:p.x+18}]);await send('touchEnd',[]);
-    await expect.poll(async()=> (await get())[0].start).toBe(5);
+    await expect.poll(get).toEqual(fixture.map(n=>({...n,start:n.start+1})));
   }finally{await context.close();}
 });
 test('V06 held ruler audition does not retrigger within one note, leaves and re-enters correctly',async({browser})=>{
@@ -314,5 +316,18 @@ test('D02 note visual bounds agree with pitch rows and ruler height',async({brow
     expect(r.height).toBe(22);
     const roll=await page.locator('.roll-scroll').last().boundingBox();
     expect(roll.height/844).toBeGreaterThan(.8);
+  }finally{await context.close();}
+});
+
+test('V04 placement drag continues extending a note as right edge scrolls',async({browser})=>{
+  const {context,page,send,get}=await touchFixture(browser,{sl:0,notes:[]});
+  try{
+    const sc=page.locator('.roll-scroll').last(),before=await sc.evaluate(e=>e.scrollLeft);
+    const a={id:1,x:170,y:350};
+    await send('touchStart',[a]);await send('touchMove',[{...a,x:377}]);
+    await expect.poll(()=>sc.evaluate(e=>e.scrollLeft)).toBeGreaterThan(before+36);
+    await send('touchEnd',[]);
+    const n=await get();expect(n).toHaveLength(1);expect(n[0].duration).toBeGreaterThan(12);
+    expect(n[0].start+n[0].duration).toBeLessThanOrEqual(128);
   }finally{await context.close();}
 });
