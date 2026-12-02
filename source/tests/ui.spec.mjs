@@ -107,3 +107,24 @@ test('eraser clears selection of deleted notes and does not destroy hidden annot
   await page.getByRole('button',{name:'元に戻す',exact:true}).click();
   await expect(memo).toBeVisible();
 });
+
+test('both hold lists cancel plain taps and share keyboard selection/focus behavior',async({page})=>{
+  await open(page,390);
+  await page.mouse.click(100,450);
+  const cent=page.getByRole('button',{name:/^セントプリセット 現在/});
+  const magnet=page.getByRole('button',{name:/^クオンタイズ\(磁石\)/});
+  const cl=page.getByRole('listbox',{name:'セントプリセット一覧'}),ml=page.getByRole('listbox',{name:/クオンタイズ一覧/});
+  for(const [button,list] of [[cent,cl],[magnet,ml]]) {
+    const before=await button.getAttribute('aria-label');
+    await button.click();await expect(list).not.toBeVisible();
+    await expect(button).toHaveAttribute('aria-label',before);
+    await button.focus();await page.keyboard.press('Enter');await expect(list).toBeVisible();
+    await page.keyboard.press('Escape');await expect(list).not.toBeVisible();
+    await expect(button).toBeFocused();await expect(button).toHaveAttribute('aria-label',before);
+    await page.keyboard.press('Enter');await expect(list).toBeVisible();
+    await list.getByRole('option').first().focus();await page.keyboard.press('Enter');
+    await expect(list).not.toBeVisible();await expect(button).toBeFocused();
+  }
+  await expect(cent).toHaveAttribute('aria-label',/現在\+100¢/);
+  await expect(magnet).toHaveAttribute('aria-label',/現在\(none\)/);
+});
