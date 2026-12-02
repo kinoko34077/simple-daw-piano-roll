@@ -1,8 +1,8 @@
 import type { Project } from "./project";
-import { TOTAL_STEPS, STEPS_PER_BEAT, STEPS_PER_BAR, TOP_MIDI, BOTTOM_MIDI, GEOMETRY_EPS, validGeometry, type Geometry } from "./timeline";
+import { TOTAL_STEPS, STEPS_PER_BEAT, MIDI_TICKS_PER_BEAT, STEPS_PER_BAR, noteExtent, TOP_MIDI, BOTTOM_MIDI, GEOMETRY_EPS, validGeometry, type Geometry } from "./timeline";
 export { TOP_MIDI, BOTTOM_MIDI, validGeometry } from "./timeline";
 
-export const MIN_DURATION = STEPS_PER_BEAT / 480; // one MIDI tick; not a snap grid
+export const MIN_DURATION = STEPS_PER_BEAT / MIDI_TICKS_PER_BEAT; // one MIDI tick; not a snap grid
 export const FREE_NUDGE = 0.25;
 export type Note = Project["notes"][number];
 type SnapMode = "floor" | "round" | "ceil";
@@ -54,20 +54,40 @@ function groupBounds(group: Geometry[]) {
   if (!group.length || !group.every(n => Number.isInteger(n.midi) && n.midi >= BOTTOM_MIDI && n.midi <= TOP_MIDI &&
       Number.isFinite(n.start) && n.start >= 0 && n.start < TOTAL_STEPS &&
       Number.isFinite(n.duration) && n.duration > 0 && n.duration <= TOTAL_STEPS)) return null;
-  const loTime = -Math.min(...group.map(n => n.start));
-  const hiTime = TOTAL_STEPS - Math.max(...group.map(n => n.start + n.duration));
+  const extent = noteExtent(group);
+  if (!extent) return null;
+  const loTime = -extent.start;
+  const hiTime = TOTAL_STEPS - extent.end;
   if (hiTime < loTime - EPS) return null;
   return {
     loTime, hiTime: Math.max(loTime, hiTime),
-    loPitch: BOTTOM_MIDI - Math.min(...group.map(n => n.midi)),
-    hiPitch: TOP_MIDI - Math.max(...group.map(n => n.midi)),
+    loPitch: BOTTOM_MIDI - extent.low,
+    hiPitch: TOP_MIDI - extent.high,
   };
 }
-export function dragDelta(group: Geometry[], anchor: Geometry, time: number, midi: number, snap: number) {
-  const b = groupBounds(group);
+function resolveDelta(b: ReturnType<typeof groupBounds>, anchor: Geometry, time: number, midi: number, snap: number) {
   if (!b) return { time: 0, pitch: 0 };
   const target = timeBetween(time, anchor.start + b.loTime, anchor.start + b.hiTime, snap, "round");
   return target === null ? { time: 0, pitch: 0 } : { time: target - anchor.start, pitch: clamp(Math.round(midi) - anchor.midi, b.loPitch, b.hiPitch) };
+}
+export function dragDelta(group: Geometry[], anchor: Geometry, time: number, midi: number, snap: number) {
+  return resolveDelta(groupBounds(group), anchor, time, midi, snap);
+}
+// A drag's selected notes and bounds are a snapshot of the press,
+// not a moving target. Compute them once, then resolve each pointer.
+export function prepareMove(group: Note[], id: string) {
+  const byId = new Map(group.map(n => [n.id, n]));
+  const anchor = byId.get(id);
+  if (!anchor) return null;
+  const bounds = groupBounds(group);
+  return {
+    anchor,
+    delta: (time: number, midi: number, snap: number) => resolveDelta(bounds, anchor, time, midi, snap),
+    apply: (notes: Note[], time: number, pitch: number) => mapChanged(notes, n => {
+      const original = byId.get(n.id);
+      return original ? patchItem(n, { start: Math.max(0, original.start + time), midi: original.midi + pitch }) : n;
+    }),
+  };
 }
 export function translateSelected(notes: Note[], ids: string[], time: number, pitch: number): Note[] {
   const set = new Set(ids), group = notes.filter(n => set.has(n.id)), b = groupBounds(group);
@@ -85,8 +105,10 @@ export function quantizeSelected(notes: Note[], ids: string[], step: number): No
 }
 export function fitCopies<T extends Geometry>(items: T[], anchor: number, snap: number): T[] | null {
   if (!items.length || !items.every(validGeometry)) return null;
-  const first = Math.min(...items.map(n => n.start));
-  const span = Math.max(...items.map(n => n.start + n.duration)) - first;
+  const extent = noteExtent(items);
+  if (!extent) return null;
+  const first = extent.start;
+  const span = extent.end - first;
   const start = timeBetween(anchor, 0, Math.max(0, TOTAL_STEPS - span), snap, "floor");
   if (start === null) return null;
   return items.map(n => ({ ...n, start: start + (n.start - first) }));

@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
-import { createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, validGeometry, mapChanged, patchItem, noteAt } from '../client/src/edit.ts';
+import { createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, validGeometry, mapChanged, patchItem, noteAt, prepareMove } from '../client/src/edit.ts';
 
+import { noteExtent, MIDI_TICKS_PER_BEAT, STEPS_PER_BEAT } from '../client/src/timeline.ts';
 const n=(id,start,duration,midi)=>({id,start,duration,midi,cents:33});
 test('note creation, resize and snap respect the roll and true off mode',()=>{
   expect(createGeometry(60,1.37,0)).toMatchObject({start:1.37,duration:4});
@@ -71,4 +72,28 @@ test('note hit testing preserves topmost order and half-open note intervals',()=
   expect(noteAt(notes,60,6)?.id).toBe('a');
   expect(noteAt(notes,60,8)).toBeUndefined();
   expect(noteAt(notes,61,5)).toBeUndefined();
+});
+
+test('prepared move retains original geometry across repeated updates and roundtrip',()=>{
+  const group=[n('a',120,4,118),n('b',122,4,119)], other=n('c',4,4,60);
+  const notes=[...group,other], move=prepareMove(group,'a');
+  for (const [time,midi,snap] of [[127,119,1],[121.37,117,0],[0,0,.5],[120,118,1]]) {
+    const d=move.delta(time,midi,snap);
+    expect(d).toEqual(dragDelta(group,group[0],time,midi,snap));
+    const changed=move.apply(notes,d.time,d.pitch);
+    expect(changed[2]).toBe(other);
+    expect(move.apply(changed,0,0)).toEqual(notes);
+  }
+  expect(move.apply(notes,0,0)).toBe(notes);
+  expect(prepareMove(group,'absent')).toBeNull();
+});
+test('extent supports large groups without argument spread and distinguishes legacy overflow',()=>{
+  const notes=Array.from({length:200000},(_,i)=>n(String(i),i%120,4,i%120));
+  expect(noteExtent(notes)).toEqual({start:0,end:123,low:0,high:119});
+  expect(dragDelta(notes,notes[0],20,0,1)).toEqual({time:5,pitch:0});
+  const legacy=[n('legacy',126,4,60)];
+  expect(noteExtent(legacy)).toEqual({start:126,end:130,low:60,high:60});
+  expect(noteExtent(legacy,true)).toEqual({start:126,end:128,low:60,high:60});
+  expect(noteExtent([])).toBeNull();
+  expect(createGeometry(60,128,0).duration).toBeCloseTo(STEPS_PER_BEAT/MIDI_TICKS_PER_BEAT,10);
 });

@@ -3,11 +3,11 @@ import type { Project } from "./project";
 import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
 import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, KEY_W, RULER_H, loadView, persistView,
-  beginPinchState, advancePinch, pinchAnchorScroll, type PinchState } from "./view";
+  beginPinchState, advancePinch, pinchAnchorScroll, gridPosition, memoPoint, strokePolyline, type PinchState } from "./view";
 import { encodeMidi } from "./midi";
-import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry, freqOf } from "./timeline";
+import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry, freqOf, noteExtent } from "./timeline";
 import { useTransport } from "./transport";
-import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, noteAt, lastWhere, type Note } from "./edit";
+import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, prepareMove, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, noteAt, lastWhere, type Note } from "./edit";
 import {
   IconCheck,
   IconChevronDown,
@@ -130,7 +130,7 @@ type Drag =
       y0: number;
       lastDS: number;
       lastDM: number;
-      group: Note[];
+      move: NonNullable<ReturnType<typeof prepareMove>>;
     }
   | { kind: "resize"; id: string }
   | { kind: "pen" }
@@ -509,7 +509,8 @@ export function App() {
   };
   const duplicateSelected = () => {
     const items = project.notes.filter(n => selectedSet.has(n.id));
-    if (items.length) placeCopies(items, Math.max(...items.map(n => n.start + n.duration)));
+    const extent = noteExtent(items);
+    if (extent) placeCopies(items, extent.end);
   };
 
   // ---------- selection transforms / view helpers ----------
@@ -626,11 +627,8 @@ export function App() {
     if (!sc) return;
     const viewW = Math.max(1, sc.clientWidth - KEY_W - 8);
     const viewH = Math.max(1, sc.clientHeight - RULER_H - 8);
-    const ns = project.notes;
-    const s0 = ns.length ? Math.min(...ns.map((n) => n.start)) : 0;
-    const s1 = ns.length ? Math.max(...ns.map((n) => n.start + visibleDuration(n))) : TOTAL_STEPS;
-    const mLo = ns.length ? Math.min(...ns.map((n) => n.midi)) : BOTTOM_MIDI;
-    const mHi = ns.length ? Math.max(...ns.map((n) => n.midi)) : TOP_MIDI;
+    const { start: s0, end: s1, low: mLo, high: mHi } = noteExtent(project.notes, true) ??
+      { start: 0, end: TOTAL_STEPS, low: BOTTOM_MIDI, high: TOP_MIDI };
     const nw = clamp(viewW / Math.max(1, s1 - s0), CELL_MIN, CELL_MAX);
     const nh = clamp(viewH / Math.max(1, mHi - mLo + 1), ROW_MIN, ROW_MAX);
     applyView(nw, nh, s0 * nw - 4, (TOP_MIDI - mHi) * nh - 4);
@@ -680,20 +678,12 @@ export function App() {
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const liveSet = new Set(liveSelIds ?? []);
   const scrubSet = useMemo(() => new Set(scrubIds), [scrubIds]);
-  const strokePoints = useMemo(() => new Map(project.strokes.map(stroke => [stroke.id, stroke.points.map(pt => `${Math.max(0, pt.x * STEPS_PER_BEAT * cellW)},${(TOP_MIDI + 1 - pt.y) * rowH}`).join(" ")])), [project.strokes, cellW, rowH]);
+  const strokePoints = useMemo(() => new Map(project.strokes.map(stroke => [stroke.id, strokePolyline(stroke.points, cellW, rowH)])), [project.strokes, cellW, rowH]);
 
   const posFromClient = (clientX: number, clientY: number) => {
     const rect = gridRef.current?.getBoundingClientRect();
     if (!rect) return null;
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
-    return {
-      x, y,
-      stepFloat: x / cellW,
-      pitchFloat: TOP_MIDI + 1 - y / rowH, // midi + fraction, row m spans [m, m+1)
-      midi: clamp(TOP_MIDI - Math.floor(y / rowH), BOTTOM_MIDI, TOP_MIDI),
-      beats: x / cellW / STEPS_PER_BEAT,
-    };
+    return gridPosition(clientX - rect.left, clientY - rect.top, cellW, rowH);
   };
 
   const eraseAt = (x: number, y: number, stepFloat: number, midi: number) => {
@@ -703,14 +693,14 @@ export function App() {
     // Hidden annotations cannot be targeted by the visible eraser.
     if (!showMemos) return;
     const textHit = lastWhere(p.texts, t => {
-      const tx = t.x * STEPS_PER_BEAT * cellW;
-      const ty = (TOP_MIDI + 1 - t.y) * rowH;
-      return Math.abs(x - tx) < 90 && Math.abs(y - ty) < 16;
+      const p = memoPoint(t, cellW, rowH);
+      return Math.abs(x - p.x) < 90 && Math.abs(y - p.y) < 16;
     });
     if (textHit) { deleteText(textHit.id); return; }
-    const strokeHit = p.strokes.find(s => s.points.some(pt =>
-      Math.hypot(pt.x * STEPS_PER_BEAT * cellW - x, (TOP_MIDI + 1 - pt.y) * rowH - y) < 12
-    ));
+    const strokeHit = p.strokes.find(s => s.points.some(pt => {
+      const point = memoPoint(pt, cellW, rowH);
+      return Math.hypot(point.x - x, point.y - y) < 12;
+    }));
     if (strokeHit) setProject(current => ({ ...current, strokes: current.strokes.filter(s => s.id !== strokeHit.id) }));
   };
 
@@ -952,8 +942,9 @@ export function App() {
       } else {
         const groupIds =
           selectedIds.includes(hit.id) && selectedIds.length > 1 ? selectedIds : [hit.id];
-        const group = project.notes
-          .filter((n) => groupIds.includes(n.id));
+        const ids = new Set(groupIds);
+        const move = prepareMove(project.notes.filter(n => ids.has(n.id)), hit.id);
+        if (!move) return;
         dragRef.current = {
           kind: "move",
           id: hit.id,
@@ -963,7 +954,7 @@ export function App() {
           y0: pos.y,
           lastDS: 0,
           lastDM: 0,
-          group,
+          move,
         };
         startPreview(hit.midi, hit.cents);
         armLongPress(pos.x, pos.y);
@@ -1027,23 +1018,15 @@ export function App() {
     }
     if (drag.kind === "move") {
       if (Math.hypot(pos.x - drag.x0, pos.y - drag.y0) > MOVE_THRESHOLD) clearLongPress();
-      const anchor = drag.group.find(n => n.id === drag.id);
-      if (!anchor) return;
-      const delta = dragDelta(drag.group, anchor, pos.stepFloat - drag.offStep, pos.pitchFloat - drag.offPitch, snapStep);
+      const anchor = drag.move.anchor;
+      const delta = drag.move.delta(pos.stepFloat - drag.offStep, pos.pitchFloat - drag.offPitch, snapStep);
       const dS = delta.time, dM = delta.pitch;
       const targetStart = anchor.start + dS, targetMidi = anchor.midi + dM;
       if (dS === drag.lastDS && dM === drag.lastDM) return;
       const prevDM = drag.lastDM;
       drag.lastDS = dS;
       drag.lastDM = dM;
-      const gmap = new Map(drag.group.map((g) => [g.id, g]));
-      setProject((p) => ({
-        ...p,
-        notes: mapChanged(p.notes, n => {
-          const g = gmap.get(n.id);
-          return g ? patchItem(n, { start: Math.max(0, g.start + dS), midi: g.midi + dM }) : n;
-        }),
-      }));
+      setProject(p => ({ ...p, notes: drag.move.apply(p.notes, dS, dM) }));
       // the held audition tone tracks the pitch under the drag in real
       // time, and a readout shows pitch + cents at the drag position
       const cents = project.notes.find((n) => n.id === drag.id)?.cents ?? 0;
@@ -1420,8 +1403,6 @@ export function App() {
   // origin when rendering too, so a memo stored (by an older build or
   // an over-the-keys drag) with x < 0 renders flush at the grid's left
   // edge instead of spilling onto the piano keys. Data is untouched.
-  const strokeToPoints = (s: Stroke) =>
-    s.points.map((pt) => `${Math.max(0, pt.x * STEPS_PER_BEAT * cellW)},${(TOP_MIDI + 1 - pt.y) * rowH}`).join(" ");
 
   const endKeyPointer = (pointerId: number) => {
     if (!endRollPointer(pointerId)) return;
@@ -2161,7 +2142,7 @@ export function App() {
                 ))}
                 {currentStroke && (
                   <polyline
-                    points={strokeToPoints(currentStroke)}
+                    points={strokePolyline(currentStroke.points, cellW, rowH)}
                     fill="none"
                     stroke={currentStroke.color}
                     strokeWidth={currentStroke.width}
@@ -2292,8 +2273,8 @@ export function App() {
 
               {/* text memos */}
               {showMemos && project.texts.map((t) => {
-                const left = Math.max(0, t.x * STEPS_PER_BEAT * cellW);
-                const top = (TOP_MIDI + 1 - t.y) * rowH;
+                const point = memoPoint(t, cellW, rowH);
+                const left = Math.max(0, point.x), top = point.y;
                 if (editingTextId === t.id) {
                   return (
                     <input
@@ -2345,10 +2326,9 @@ export function App() {
                       setSelectedTextId(t.id);
                       setSelectedIds([]);
                       setPrimaryId(null);
-                      const rect = gridRef.current?.getBoundingClientRect();
-                      if (!rect) return;
-                      const beats = (e.clientX - rect.left) / cellW / STEPS_PER_BEAT;
-                      const pitchFloat = TOP_MIDI + 1 - (e.clientY - rect.top) / rowH;
+                      const pos = posFromClient(e.clientX, e.clientY);
+                      if (!pos) return;
+                      const { beats, pitchFloat } = pos;
                       dragRef.current = { kind: "textmove", id: t.id, offX: beats - t.x, offY: pitchFloat - t.y };
                     }}
                     onDoubleClick={(e) => {

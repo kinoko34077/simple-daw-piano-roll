@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { beginPinchState, advancePinch, pinchAnchorScroll } from '../client/src/view.ts';
+import { beginPinchState, advancePinch, pinchAnchorScroll, gridPosition, memoPoint, strokePolyline } from '../client/src/view.ts';
 const key='simple-daw-piano-roll:project:v1';
 const grid=p=>p.getByRole('application',{name:'ピアノロール グリッド'});
 const menu=p=>p.getByRole('button',{name:/^メニュー\(音量/});
@@ -71,4 +71,18 @@ test('diagonal pinch uses independent spreads and anchors both axes',()=>{
   const anchor=pinchAnchorScroll(p,z.cellW,z.rowH,{left:0,top:0});
   expect((anchor.sl+130-44)/15).toBeCloseTo(p.anchorStep,10);
   expect(120-(anchor.st+120-22)/30).toBeCloseTo(p.anchorPitch,10);
+});
+
+test('memo projection roundtrips beat and pitch and clips only stroke display',()=>{
+  for(const [w,h] of [[1,1],[18,20],[48,40]]) {
+    const point={x:3.25,y:60.75}, p=memoPoint(point,w,h);
+    const back=gridPosition(p.x,p.y,w,h);
+    expect(back.beats).toBeCloseTo(point.x,10);
+    expect(back.pitchFloat).toBeCloseTo(point.y,10);
+    expect(back.midi).toBe(60);
+    expect(gridPosition(0,0,w,h).midi).toBe(119);
+    expect(gridPosition(0,120*h,w,h).midi).toBe(0);
+    expect(memoPoint({x:-1,y:60},w,h).x).toBe(-4*w);
+    expect(strokePolyline([{x:-1,y:60},point],w,h)).toBe(`0,${60*h} ${p.x},${p.y}`);
+  }
 });
