@@ -7,6 +7,7 @@ import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, KEY_W, RULER_H, loadView, persist
 import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry, freqOf, noteExtent } from "./timeline";
 import { useTransport } from "./transport";
+import { usePressList } from "./press-list";
 import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, prepareMove, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, noteAt, lastWhere, type Note } from "./edit";
 import {
   IconCheck,
@@ -104,17 +105,6 @@ const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(3
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const noteName = (midi: number) => `${NOTE_NAMES[midi % 12] ?? "?"}${Math.floor(midi / 12) - 1}`;
 const isBlack = (midi: number) => [1, 3, 6, 8, 10].includes(midi % 12);
-const listValueAtPoint = (pop: HTMLElement | null, key: "cent" | "snap", x: number, y: number): number | null => {
-  if (!pop) return null;
-  for (const el of Array.from(pop.querySelectorAll<HTMLElement>(`[data-${key}]`))) {
-    const r = el.getBoundingClientRect();
-    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
-      const v = Number(el.dataset[key]);
-      return Number.isFinite(v) ? v : null;
-    }
-  }
-  return null;
-};
 const fmtBeats = (steps: number) => {
   const b = steps / STEPS_PER_BEAT;
   return Number.isInteger(b) ? String(b) : b.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
@@ -185,46 +175,9 @@ export function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   useEffect(() => { if (!menuOpen) setConfirmClear(null); }, [menuOpen]);
   const [sheetDismissedFor, setSheetDismissedFor] = useState<string | null>(null);
-  // Cents bar interactions. The cents value shown next to the pitch IS
-  // the editor: tapping it swaps it in place for a numeric input
-  // (centEditingId = the note being edited, centDraft = its text). The
-  // preset strip is gone: one button (row 2) opens the 2×5 preset
-  // grid as an overlay while pressed; dragging without lifting moves
-  // the highlight (centHiRef), releasing commits it once. When opened
-  // by a plain click (keyboard / mouse without drag) the grid stays
-  // open and its cells are clickable (centPopClick).
   const [centEditingId, setCentEditingId] = useState<string | null>(null);
   const [centDraft, setCentDraft] = useState("");
-  const [centPopOpen, setCentPopOpen] = useState(false);
-  const [centPopClick, setCentPopClick] = useState(false);
-  const [centHi, setCentHi] = useState<number | null>(null);
-  const centHiRef = useRef<number | null>(null);
-  const centBtnRef = useRef<HTMLButtonElement | null>(null);
-  const centSuppressClickRef = useRef(0);
-  const centPopRef = useRef<HTMLDivElement | null>(null);
-  const centGestureRef = useRef<number | null>(null);
-  // Magnet (quantize) press-and-drag list: same interaction pattern as
-  // the cents preset list, anchored at the magnet button. The list is
-  // position:fixed (anchor captured when it opens) so the toolbar's
-  // horizontal scroll container cannot clip it.
-  const [magnetPopOpen, setMagnetPopOpen] = useState(false);
-  const [magnetPopClick, setMagnetPopClick] = useState(false);
-  const [magnetHi, setMagnetHi] = useState<number | null>(null);
   const [magnetAnchor, setMagnetAnchor] = useState<{ left: number; top: number } | null>(null);
-  const magnetHiRef = useRef<number | null>(null);
-  const magnetBtnRef = useRef<HTMLButtonElement | null>(null);
-  const magnetPopRef = useRef<HTMLDivElement | null>(null);
-  const magnetGestureRef = useRef<number | null>(null);
-  const magnetSuppressClickRef = useRef(0);
-  useEffect(() => { if (centPopClick) centPopRef.current?.querySelector<HTMLElement>('[aria-selected="true"],[role="option"]')?.focus(); }, [centPopClick]);
-  useEffect(() => { if (magnetPopClick) magnetPopRef.current?.querySelector<HTMLElement>('[aria-selected="true"],[role="option"]')?.focus(); }, [magnetPopClick]);
-  const listKeys = (e: React.KeyboardEvent<HTMLElement>, columns: number) => {
-    const keys: Record<string,number> = {ArrowLeft:-1,ArrowRight:1,ArrowUp:-columns,ArrowDown:columns};
-    const delta = keys[e.key]; if (delta === undefined) return;
-    const options = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="option"]'));
-    const i = options.indexOf(document.activeElement as HTMLElement);
-    if (i >= 0 && options.length) { e.preventDefault(); options[(i+delta+options.length)%options.length]?.focus(); }
-  };
   // Metronome on/off (persisted with the view state).
   const [metroOn, setMetroOn] = useState(initialView.metro ?? false);
   // Pen colour palette panel (floating over the roll's top-right):
@@ -416,50 +369,12 @@ export function App() {
   };
 
   // ---------- cents bar: inline edit + press-and-drag preset list ----------
-  const updateCentHi = (v: number | null) => {
-    centHiRef.current = v;
-    setCentHi(v);
-  };
-  // Which preset (if any) is under the point? The list opens upward
-  // from the row-2 button; points outside it (the button itself, or
-  // anywhere else) mean "no selection" = releasing there cancels.
-  const centAtPoint = (x: number, y: number) => listValueAtPoint(centPopRef.current, "cent", x, y);
-  const centPressStart = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    const n = selectedNote;
-    if (!n) return;
-    if (centGestureRef.current !== null || (e.pointerType === "mouse" && e.button !== 0)) return;
-    centGestureRef.current = e.pointerId;
-    setCentPopClick(false);
-    setCentPopOpen(true);
-    updateCentHi(centAtPoint(e.clientX, e.clientY));
-    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* noop */ }
-    startPreview(n.midi, n.cents);
-  };
-  const centPressMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (centGestureRef.current !== e.pointerId) return;
-    const n = selectedNote;
-    const v = centAtPoint(e.clientX, e.clientY);
-    if (v !== centHiRef.current) {
-      updateCentHi(v);
-      // audition follows the highlighted preset while dragging
-      if (n && v !== null) updatePreview(n.midi, v);
-    }
-  };
-  const centPressEnd = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (centGestureRef.current !== e.pointerId) return;
-    centGestureRef.current = null;
-    // The click event that follows this pointerup belongs to the
-    // gesture; the button's onClick must ignore it (it only serves
-    // keyboard / no-pointer activation).
-    centSuppressClickRef.current = Date.now();
-    const v = e.type === "pointerup" ? centAtPoint(e.clientX, e.clientY) : null;
-    updateCentHi(null);
-    setCentPopOpen(false);
-    stopPreview();
-    // One commit on release = one history entry. No highlight (plain
-    // tap, or released outside the list) keeps the current value.
-    if (v !== null) applyCents(v);
-  };
+  const centList = usePressList({
+    key: "cent", enabled: centsBarOpen, onCommit: applyCents,
+    onStart: () => { if (selectedNote) startPreview(selectedNote.midi, selectedNote.cents); },
+    onHighlight: value => { if (selectedNote) updatePreview(selectedNote.midi, value); },
+    onEnd: stopPreview,
+  });
   const commitCentDraft = () => {
     const v = Math.round(Number(centDraft));
     if (!centCancelRef.current && centDraft.trim() && Number.isFinite(v)) applyCents(clamp(v, -100, 100));
@@ -540,60 +455,16 @@ export function App() {
     const step = SNAP_ITEMS[idx]?.step ?? 0;
     if (step > 0 && selectedIds.length) setProject(p => ({ ...p, notes: quantizeSelected(p.notes, selectedIds, step) }));
   };
-  const updateMagnetHi = (v: number | null) => {
-    magnetHiRef.current = v;
-    setMagnetHi(v);
-  };
-  const magnetAtPoint = (x: number, y: number) => listValueAtPoint(magnetPopRef.current, "snap", x, y);
-  const openMagnetList = () => {
-    const r = magnetBtnRef.current?.getBoundingClientRect();
-    if (r) {
+  const magnetList = usePressList({
+    key: "snap", onCommit: applySnapItem,
+    onOpen: button => {
+      const r = button.getBoundingClientRect();
       setMagnetAnchor({
         left: clamp(r.left, 4, Math.max(4, window.innerWidth - 184)),
         top: r.bottom + 4,
       });
-    }
-    setMagnetPopOpen(true);
-  };
-  const magnetPressStart = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (magnetGestureRef.current !== null || (e.pointerType === "mouse" && e.button !== 0)) return;
-    magnetGestureRef.current = e.pointerId;
-    setMagnetPopClick(false);
-    openMagnetList();
-    updateMagnetHi(magnetAtPoint(e.clientX, e.clientY));
-    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* noop */ }
-  };
-  const magnetPressMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (magnetGestureRef.current !== e.pointerId) return;
-    const v = magnetAtPoint(e.clientX, e.clientY);
-    if (v !== magnetHiRef.current) updateMagnetHi(v);
-  };
-  const magnetPressEnd = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (magnetGestureRef.current !== e.pointerId) return;
-    magnetGestureRef.current = null;
-    magnetSuppressClickRef.current = Date.now();
-    const v = e.type === "pointerup" ? magnetAtPoint(e.clientX, e.clientY) : null;
-    updateMagnetHi(null);
-    setMagnetPopOpen(false);
-    // No highlight (plain tap, or released outside the list) keeps the
-    // current interval untouched.
-    if (v !== null) applySnapItem(v);
-  };
-  const magnetClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
-    // Click-mode (keyboard / no-drag mouse): toggle the clickable list.
-    if (e.detail !== 0 && Date.now() - magnetSuppressClickRef.current < 600) {
-      magnetSuppressClickRef.current = 0;
-      return;
-    }
-    if (magnetPopClick) {
-      setMagnetPopOpen(false);
-      setMagnetPopClick(false);
-    } else {
-      openMagnetList();
-      setMagnetPopClick(true);
-      updateMagnetHi(null);
-    }
-  };
+    },
+  });
 
   const pendingViewScrollRef = useRef<{ left: number; top: number } | null>(null);
   useLayoutEffect(() => {
@@ -1220,10 +1091,10 @@ export function App() {
         if (helpOpen) { setHelpOpen(false); e.preventDefault(); return; }
         if (menuOpen) { setMenuOpen(false); e.preventDefault(); return; }
         if (bpmOpen) { setBpmOpen(false); e.preventDefault(); return; }
-        if (centPopClick) { setCentPopOpen(false); setCentPopClick(false); centBtnRef.current?.focus(); e.preventDefault(); return; }
-        if (magnetPopClick) { setMagnetPopOpen(false); setMagnetPopClick(false); magnetBtnRef.current?.focus(); e.preventDefault(); return; }
+        if (centList.clickable) { centList.close(true); e.preventDefault(); return; }
+        if (magnetList.clickable) { magnetList.close(true); e.preventDefault(); return; }
       }
-      if (helpOpen || menuOpen || bpmOpen || centPopClick || magnetPopClick || target?.closest("[aria-modal=true]")) return;
+      if (helpOpen || menuOpen || bpmOpen || centList.clickable || magnetList.clickable || target?.closest("[aria-modal=true]")) return;
       if (e.code === "Space" && target?.closest("button,[role=button],[role=option]")) return;
       const mod = e.ctrlKey || e.metaKey;
       if (e.code === "Space") {
@@ -1586,18 +1457,13 @@ export function App() {
               moved to the top row, so they are not repeated here. */}
           <span className="flex shrink-0 items-center gap-0.5">
             <button
-              ref={magnetBtnRef}
+              ref={magnetList.buttonRef}
               type="button"
               title="クオンタイズ(磁石)"
               aria-label={`クオンタイズ(磁石) 現在${SNAP_ITEMS[snapIdx]?.label ?? "(none)"}(押しっぱなしでドラッグして選択)`}
-              aria-expanded={magnetPopOpen}
+              aria-expanded={magnetList.open}
               aria-pressed={snapOn}
-              onPointerDown={magnetPressStart}
-              onPointerMove={magnetPressMove}
-              onPointerUp={magnetPressEnd}
-              onPointerCancel={magnetPressEnd}
-              onLostPointerCapture={magnetPressEnd}
-              onClick={magnetClick}
+              {...magnetList.trigger}
               className={`relative flex h-8 w-8 shrink-0 touch-none items-center justify-center rounded-lg text-[15px] ${
                 snapOn ? "bg-[#5eead4] font-bold text-black" : "bg-[var(--surface2)] text-[var(--text)]"
               }`}
@@ -2499,38 +2365,22 @@ export function App() {
           </div>
           <div className="relative flex h-9 items-center">
             <button
-              ref={centBtnRef}
+              ref={centList.buttonRef}
               type="button"
               aria-label={`セントプリセット 現在${selectedNote.cents > 0 ? `+${selectedNote.cents}` : selectedNote.cents}¢(押しっぱなしでドラッグして選択)`}
-              aria-expanded={centPopOpen}
-              onPointerDown={centPressStart}
-              onPointerMove={centPressMove}
-              onPointerUp={centPressEnd}
-              onPointerCancel={centPressEnd}
-              onLostPointerCapture={centPressEnd}
-              onClick={(e) => {
-                // A pointer press-drag already opened/closed the list
-                // via the gesture handlers; the click that follows it
-                // must not reopen it. A click with no gesture (keyboard)
-                // toggles the clickable list instead.
-                if (e.detail !== 0 && Date.now() - centSuppressClickRef.current < 600) {
-                  centSuppressClickRef.current = 0;
-                  return;
-                }
-                if (centPopClick) { setCentPopOpen(false); setCentPopClick(false); }
-                else { setCentPopOpen(true); setCentPopClick(true); updateCentHi(null); }
-              }}
+              aria-expanded={centList.open}
+              {...centList.trigger}
               style={{ background: centColor(selectedNote.cents) }}
               className="flex h-8 touch-none items-center rounded-lg px-3 font-mono text-sm font-bold text-black"
             >
               ¢ {selectedNote.cents > 0 ? `+${selectedNote.cents}` : selectedNote.cents}
             </button>
-            {centPopOpen && (
+            {centList.open && (
               <div
-                ref={centPopRef}
+                ref={centList.popupRef}
                 role="listbox"
                 aria-label="セントプリセット一覧"
-                onKeyDown={(e) => listKeys(e, 2)}
+                onKeyDown={(e) => centList.keys(e, 2)}
                 className="absolute bottom-full left-0 z-50 mb-1 w-48 rounded-xl border border-[#ffb454]/40 bg-[#1d1a12] p-1 shadow-2xl"
               >
                 {/* 2 columns × 5 rows: left = positives descending,
@@ -2542,7 +2392,7 @@ export function App() {
                 <div className="grid grid-cols-2 gap-1">
                   {CENT_GRID_ROWS.flat().map((d) => {
                     const c = d.v;
-                    const isHi = centHi === c;
+                    const isHi = centList.highlight === c;
                     const isCur = selectedNote.cents === c;
                     return (
                       <button
@@ -2550,15 +2400,9 @@ export function App() {
                         key={c}
                         data-cent={c}
                         role="option"
-                        tabIndex={centPopClick ? 0 : -1}
+                        tabIndex={centList.clickable ? 0 : -1}
                         aria-selected={isCur}
-                        onClick={() => {
-                          if (!centPopClick) return;
-                          applyCents(c);
-                          setCentPopOpen(false);
-                          setCentPopClick(false);
-                          centBtnRef.current?.focus();
-                        }}
+                        onClick={() => centList.choose(c)}
                         style={{ background: d.bg }}
                         className={`flex h-10 items-center justify-center rounded-lg font-mono text-black ${
                           isHi
@@ -2657,17 +2501,17 @@ export function App() {
           press-and-drag the item under the finger is highlighted
           (ring + bold, not colour alone); in click mode the items
           are directly clickable. (none) shows the magnet-off state. */}
-      {magnetPopOpen && magnetAnchor && (
+      {magnetList.open && magnetAnchor && (
         <div
-          ref={magnetPopRef}
+          ref={magnetList.popupRef}
           role="listbox"
           aria-label="クオンタイズ一覧(FL Studio表記)"
-          onKeyDown={(e) => listKeys(e, 1)}
+          onKeyDown={(e) => magnetList.keys(e, 1)}
           className="fixed z-[65] w-44 rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-1 shadow-2xl"
           style={{ left: magnetAnchor.left, top: magnetAnchor.top }}
         >
           {SNAP_ITEMS.map((it, i) => {
-            const isHi = magnetHi === i;
+            const isHi = magnetList.highlight === i;
             const isCur = snapIdx === i;
             return (
               <button
@@ -2675,15 +2519,9 @@ export function App() {
                 key={it.label}
                 data-snap={i}
                 role="option"
-                tabIndex={magnetPopClick ? 0 : -1}
+                tabIndex={magnetList.clickable ? 0 : -1}
                 aria-selected={isCur}
-                onClick={() => {
-                  if (!magnetPopClick) return;
-                  applySnapItem(i);
-                  setMagnetPopOpen(false);
-                  setMagnetPopClick(false);
-                  magnetBtnRef.current?.focus();
-                }}
+                onClick={() => magnetList.choose(i)}
                 className={`flex h-9 w-full items-center justify-between rounded-lg px-2.5 font-mono text-[13px] text-[var(--text)] ${
                   isHi
                     ? "bg-[#5eead4] font-bold text-black"
