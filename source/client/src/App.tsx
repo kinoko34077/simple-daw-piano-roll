@@ -549,7 +549,56 @@ export function App() {
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const liveSet = new Set(liveSelIds ?? []);
   const scrubSet = useMemo(() => new Set(scrubIds), [scrubIds]);
-  const strokePoints = useMemo(() => new Map(project.strokes.map(stroke => [stroke.id, strokePolyline(stroke.points, cellW, rowH)])), [project.strokes, cellW, rowH]);
+  // Playback position changes do not invalidate the static roll layers.
+  const keyRows = useMemo(() => Array.from({ length: ROWS }, (_, i) => {
+      const midi = TOP_MIDI - i;
+      const black = isBlack(midi);
+      return (
+        <button
+          key={midi}
+          type="button"
+          tabIndex={-1}
+          aria-label={`鍵盤 ${noteName(midi)}(タップで試聴、ドラッグで無音スクロール)`}
+          onContextMenu={(e) => e.preventDefault()}
+          className={`flex w-full touch-none items-center justify-end border-b border-r pr-1.5 font-mono text-[10px] ${
+            black ? "border-[#0b0e13] bg-[#23262b] text-[#9aa4b0]" : "border-[#c9ced6] bg-[#e8eaed] text-[#333]"
+          } ${midi % 12 === 0 ? "font-bold" : ""}`}
+          style={{ height: rowH, minHeight: rowH, fontSize: Math.min(10, rowH * 0.8), lineHeight: `${rowH}px`, overflow: "hidden" }}
+        >
+          {midi % 12 === 0 || rowH >= 26 ? noteName(midi) : ""}
+        </button>
+      );
+    }), [rowH]);
+  const shadedRows = useMemo(() => Array.from({ length: ROWS }, (_, i) => {
+      const midi = TOP_MIDI - i;
+      const black = isBlack(midi);
+      const isC = midi % 12 === 0;
+      return (
+        <div
+          key={midi}
+          className="pointer-events-none absolute left-0 w-full"
+          style={{
+            top: i * rowH,
+            height: rowH,
+            background: black ? "rgba(0,0,0,0.38)" : "rgba(255,255,255,0.055)",
+            borderTop: isC ? "1px solid rgba(230,237,243,0.30)" : undefined,
+            borderLeft: isC ? "3px solid rgba(182,240,156,0.55)" : undefined,
+          }}
+        />
+      );
+    }), [rowH]);
+  const committedStrokes = useMemo(() => showMemos ? project.strokes.map((s) => (
+        <polyline
+          key={s.id}
+          points={strokePolyline(s.points, cellW, rowH)}
+          fill="none"
+          stroke={s.color}
+          strokeWidth={s.width}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          opacity={0.9}
+        />
+      )) : null, [showMemos, project.strokes, cellW, rowH]);
 
   const posFromClient = (clientX: number, clientY: number) => {
     const rect = gridRef.current?.getBoundingClientRect();
@@ -1904,25 +1953,7 @@ export function App() {
               onPointerCancel={(e) => endKeyPointer(e.pointerId)}
               onLostPointerCapture={(e) => endKeyPointer(e.pointerId)}
             >
-              {Array.from({ length: ROWS }, (_, i) => {
-                const midi = TOP_MIDI - i;
-                const black = isBlack(midi);
-                return (
-                  <button
-                    key={midi}
-                    type="button"
-                    tabIndex={-1}
-                    aria-label={`鍵盤 ${noteName(midi)}(タップで試聴、ドラッグで無音スクロール)`}
-                    onContextMenu={(e) => e.preventDefault()}
-                    className={`flex w-full touch-none items-center justify-end border-b border-r pr-1.5 font-mono text-[10px] ${
-                      black ? "border-[#0b0e13] bg-[#23262b] text-[#9aa4b0]" : "border-[#c9ced6] bg-[#e8eaed] text-[#333]"
-                    } ${midi % 12 === 0 ? "font-bold" : ""}`}
-                    style={{ height: rowH, minHeight: rowH, fontSize: Math.min(10, rowH * 0.8), lineHeight: `${rowH}px`, overflow: "hidden" }}
-                  >
-                    {midi % 12 === 0 || rowH >= 26 ? noteName(midi) : ""}
-                  </button>
-                );
-              })}
+              {keyRows}
             </div>
 
             {/* grid */}
@@ -1958,24 +1989,7 @@ export function App() {
                   the LIGHTER rows, black-key rows are darker. C rows get
                   a stronger top border (octave boundary) and a left-edge
                   marker so octaves are identifiable without colour. */}
-              {Array.from({ length: ROWS }, (_, i) => {
-                const midi = TOP_MIDI - i;
-                const black = isBlack(midi);
-                const isC = midi % 12 === 0;
-                return (
-                  <div
-                    key={midi}
-                    className="pointer-events-none absolute left-0 w-full"
-                    style={{
-                      top: i * rowH,
-                      height: rowH,
-                      background: black ? "rgba(0,0,0,0.38)" : "rgba(255,255,255,0.055)",
-                      borderTop: isC ? "1px solid rgba(230,237,243,0.30)" : undefined,
-                      borderLeft: isC ? "3px solid rgba(182,240,156,0.55)" : undefined,
-                    }}
-                  />
-                );
-              })}
+              {shadedRows}
 
               {/* loop range band */}
               {loopRange && (
@@ -1994,18 +2008,7 @@ export function App() {
                 viewBox={`0 0 ${gridW} ${gridH}`}
                 aria-hidden="true"
               >
-                {project.strokes.map((s) => (
-                  <polyline
-                    key={s.id}
-                    points={strokePoints.get(s.id)}
-                    fill="none"
-                    stroke={s.color}
-                    strokeWidth={s.width}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    opacity={0.9}
-                  />
-                ))}
+                {committedStrokes}
                 {currentStroke && (
                   <polyline
                     points={strokePolyline(currentStroke.points, cellW, rowH)}

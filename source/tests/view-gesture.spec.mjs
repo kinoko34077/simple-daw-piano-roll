@@ -86,3 +86,26 @@ test('memo projection roundtrips beat and pitch and clips only stroke display',(
     expect(strokePolyline([{x:-1,y:60},point],w,h)).toBe(`0,${60*h} ${p.x},${p.y}`);
   }
 });
+
+
+test('static roll layers follow zoom and memo visibility during playback',async({page})=>{
+  await page.setViewportSize({width:390,height:844});
+  await page.addInitScript(k=>localStorage.setItem(k,JSON.stringify({updatedAt:null,project:{bpm:120,notes:[{id:'n',midi:60,start:0,duration:8,cents:0}],texts:[],strokes:[{id:'s',color:'#ffffff',width:2,points:[{x:1,y:60},{x:2,y:61}]}]}})),key);
+  await page.goto('./');
+  const g=grid(page), keys=page.getByRole('button',{name:/^鍵盤 /}), stroke=g.locator('svg polyline');
+  const toggle=page.getByRole('button',{name:'メモ・手書きの表示切替',exact:true});
+  await expect(keys).toHaveCount(120);
+  await expect(stroke).toHaveAttribute('points','72,1200 144,1180');
+  await page.getByRole('button',{name:'再生',exact:true}).click();
+  await expect(page.getByRole('button',{name:'停止',exact:true})).toBeVisible();
+  await toggle.click();await expect(stroke).toHaveCount(0);
+  await menu(page).click();
+  await page.getByRole('button',{name:'横ズーム拡大',exact:true}).click();
+  await page.getByRole('button',{name:'縦ズーム拡大',exact:true}).click();
+  await expect.poll(()=>g.evaluate(e=>e.clientHeight)).toBe(120*23);
+  await expect.poll(()=>keys.first().evaluate(e=>e.getBoundingClientRect().height)).toBe(23);
+  await menu(page).click();
+  await toggle.click();await expect(stroke).toHaveAttribute('points','84,1380 168,1357');
+  await expect(keys).toHaveCount(120);
+  await page.getByRole('button',{name:'停止',exact:true}).click();
+});
