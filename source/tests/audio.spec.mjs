@@ -30,13 +30,21 @@ test('representative coherent chord PCM peak without altering single-note gain',
 });
 
 test('audio resume denial leaves editing available and reports retry',async({page})=>{
-  await page.addInitScript(()=>{AudioContext.prototype.resume=function(){return Promise.reject(new Error('denied'));};Object.defineProperty(AudioContext.prototype,'state',{get(){return 'suspended';}});});
+  await page.setViewportSize({width:390,height:844});
+  await page.addInitScript(()=>{
+    AudioContext.prototype.resume=function(){return Promise.reject(new Error('denied'));};
+    Object.defineProperty(AudioContext.prototype,'state',{get(){return 'suspended';}});
+    // Keep the placement area empty regardless of UI chrome dimensions.
+    localStorage.setItem('simple-daw-piano-roll:project:v1',JSON.stringify({updatedAt:null,project:{bpm:120,notes:[{id:'existing',midi:60,start:64,duration:4,cents:0}],texts:[],strokes:[]}}));
+    localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:18,rowH:20,sl:0}));
+  });
   await page.goto('./');
   await page.getByRole('button',{name:'再生',exact:true}).click();
   await expect(page.getByRole('status').filter({hasText:'音声を開始できませんでした'})).toBeVisible();
   await expect(page.getByRole('button',{name:'再生',exact:true})).toBeVisible();
-  const notes=page.locator('[data-note-id]');await expect(notes).toHaveCount(24);
-  await page.mouse.click(100,450);await expect(notes).toHaveCount(25);
+  const notes=page.locator('[data-note-id]');await expect(notes).toHaveCount(1);
+  await page.mouse.click(100,450);await expect(notes).toHaveCount(2);
+  await expect.poll(()=>page.evaluate(()=>JSON.parse(localStorage.getItem('simple-daw-piano-roll:project:v1')).project.notes.length)).toBe(2);
 });
 
 test('static build serves the upstream icon notices',async({request})=>{
