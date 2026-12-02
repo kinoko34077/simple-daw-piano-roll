@@ -5,22 +5,24 @@
 
 
 @theme {
-  --text-xs: 12px;
-  --text-xs--line-height: 16px;
-  --text-sm: 14px;
-  --text-sm--line-height: 20px;
-  --text-base: 16px;
-  --text-base--line-height: 24px;
-  --text-lg: 18px;
-  --text-lg--line-height: 28px;
-  --text-xl: 20px;
-  --text-xl--line-height: 28px;
-  --text-2xl: 24px;
-  --text-2xl--line-height: 32px;
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.75rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+  --text-2xl: 1.5rem;
+  --text-2xl--line-height: 2rem;
 }
 
 /* Studio console: dark in both system modes by design (a DAW grid). */
 :root {
+  /* UI chrome scales independently of musical px/step and px/row. */
+  font-size: clamp(16px, 4.55vw, 17.6px);
   color-scheme: dark;
   --bg: #0b0e13;
   --surface: #14181f;
@@ -79,3 +81,15 @@
 input[type="range"] { accent-color: #b6f09c; }
 
 html, body, #root { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+
+/* Button drags pan the roll, while toolbar labels/gaps retain native overflow scrolling. */
+[data-roll-pan-toolbar] > button,
+[data-roll-pan-toolbar] > span > button { touch-action: none; }
+@media (min-width: 360px) {
+  .app-root button svg { scale: 1.1; }
+}
+/* Keep the compact first row within the minimum supported 320px viewport. */
+@media (max-width: 359px) {
+  [data-roll-pan-toolbar].relative { gap: 1px; padding-inline: 4px; }
+  [data-roll-pan-toolbar].relative > span { gap: 1px; }
+}
