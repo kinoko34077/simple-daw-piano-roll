@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { beginPinchState, advancePinch, pinchAnchorScroll } from '../client/src/view.ts';
 const key='simple-daw-piano-roll:project:v1';
 const grid=p=>p.getByRole('application',{name:'ピアノロール グリッド'});
 const menu=p=>p.getByRole('button',{name:/^メニュー\(音量/});
@@ -42,4 +43,32 @@ test('keyboard drag stops the held preview after crossing the movement threshold
   await page.mouse.move(28,460,{steps:5});
   expect(await page.evaluate(()=>window.__started)).toBe(n);
   await page.mouse.up();
+});
+
+test('pinch geometry preserves the dead zone, locked axis and anchor without a DOM',()=>{
+  const start={sl:100,st:200,cellW:10,rowH:20},origin={left:0,top:0};
+  const p=beginPinchState({x:100,y:100},{x:160,y:140},start,origin);
+  expect(advancePinch(p,{x:99,y:100},{x:161,y:140})).toBeNull();
+  expect(p.mode).toBe('undecided');
+  expect(advancePinch(p,{x:85,y:100},{x:175,y:140})).toEqual({kind:'zoom',cellW:15});
+  expect(p.axis).toBe('x');
+  expect(advancePinch(p,{x:85,y:60},{x:175,y:180})).toEqual({kind:'zoom',cellW:15});
+  expect(p.axis).toBe('x');
+  const anchor=pinchAnchorScroll(p,15,20,origin);
+  expect(anchor.st).toBeUndefined();
+  expect((anchor.sl+130-44)/15).toBeCloseTo(p.anchorStep,10);
+});
+test('pan keeps its initial scroll and never changes mode into zoom',()=>{
+  const p=beginPinchState({x:100,y:100},{x:160,y:140},{sl:100,st:200,cellW:10,rowH:20});
+  expect(advancePinch(p,{x:80,y:90},{x:140,y:130})).toEqual({kind:'pan',sl:120,st:210});
+  expect(advancePinch(p,{x:50,y:50},{x:170,y:170}).kind).toBe('pan');
+  expect(pinchAnchorScroll(p,10,20,{left:0,top:0})).toEqual({});
+});
+test('diagonal pinch uses independent spreads and anchors both axes',()=>{
+  const p=beginPinchState({x:100,y:100},{x:160,y:140},{sl:100,st:200,cellW:10,rowH:20},{left:0,top:0});
+  const z=advancePinch(p,{x:85,y:90},{x:175,y:150});
+  expect(z).toEqual({kind:'zoom',cellW:15,rowH:30});expect(p.axis).toBe('both');
+  const anchor=pinchAnchorScroll(p,z.cellW,z.rowH,{left:0,top:0});
+  expect((anchor.sl+130-44)/15).toBeCloseTo(p.anchorStep,10);
+  expect(120-(anchor.st+120-22)/30).toBeCloseTo(p.anchorPitch,10);
 });
