@@ -50,3 +50,94 @@ test('stale tab close never overwrites newer edit; stale save refuses and allows
     expect(JSON.stringify(backup.project)).not.toBe(JSON.stringify(JSON.parse(newer).project));
   }finally{await context.close();}
 });
+
+const lockName=key+':write';
+async function holdLock(page){
+  await page.evaluate(name=>new Promise(resolve=>{
+    void navigator.locks.request(name,()=>new Promise(release=>{window.__releaseSave=release;resolve();}));
+  }),lockName);
+}
+async function releaseLock(page){await page.evaluate(()=>window.__releaseSave());}
+test('simultaneous edits from same base serialize; losing tab retains its committed draft',async({browser})=>{
+  const context=await browser.newContext({viewport:{width:390,height:844}});
+  const a=await context.newPage(),b=await context.newPage(),gate=await context.newPage();
+  try{
+    await open(a);await open(b);await open(gate);
+    await holdLock(gate);
+    await a.mouse.click(100,450);await expect(notes(a)).toHaveCount(25);
+    await b.mouse.click(220,430);await expect(notes(b)).toHaveCount(25);
+    expect(await getRaw(a)).toBe(null);
+    expect(await gate.evaluate(k=>Object.keys(localStorage).filter(x=>x.startsWith(k+':pending:')).length,key)).toBe(2);
+    await releaseLock(gate);
+    await expect.poll(async()=>JSON.parse(await getRaw(a) || 'null')?.project.notes.length).toBe(25);
+    await expect(b.getByRole('alert')).toBeVisible();
+    const raw=await getRaw(a);
+    const download=b.waitForEvent('download');await b.getByRole('button',{name:'編集データをバックアップ'}).click();
+    const draft=JSON.parse(await readFile(await(await download).path(),'utf8'));
+    expect(draft.project.notes).toHaveLength(25);
+    expect(draft.project.notes.at(-1)).not.toEqual(JSON.parse(raw).project.notes.at(-1));
+    expect(await getRaw(a)).toBe(raw);
+    await expect.poll(()=>gate.evaluate(k=>Object.keys(localStorage).filter(x=>x.startsWith(k+':pending:')).length,key)).toBe(1);
+  }finally{await context.close();}
+});
+test('queued edits coalesce, undo cancels only the latest change; no pending copy after success',async({browser})=>{
+  const context=await browser.newContext({viewport:{width:390,height:844}});
+  const a=await context.newPage(),gate=await context.newPage();
+  try{
+    await open(a);await open(gate);await holdLock(gate);
+    await a.mouse.click(100,450);await a.mouse.click(220,430);
+    await expect(notes(a)).toHaveCount(26);
+    await a.getByRole('button',{name:'元に戻す',exact:true}).click();await expect(notes(a)).toHaveCount(25);
+    expect(await getRaw(a)).toBe(null);
+    await releaseLock(gate);
+    await expect.poll(async()=>JSON.parse(await getRaw(a)||'null')?.project.notes.length).toBe(25);
+    await expect.poll(()=>a.evaluate(k=>Object.keys(localStorage).filter(x=>x.startsWith(k+':pending:')).length,key)).toBe(0);
+    await a.reload();await expect(notes(a)).toHaveCount(25);
+  }finally{await context.close();}
+});
+test('reload while locked restores same-base staged edit and commits after release',async({browser})=>{
+  const context=await browser.newContext({viewport:{width:390,height:844}});
+  const a=await context.newPage(),gate=await context.newPage();
+  try{
+    await open(a);await open(gate);await holdLock(gate);
+    await a.mouse.click(100,450);await expect(notes(a)).toHaveCount(25);
+    expect(await getRaw(a)).toBe(null);
+    a.once('dialog',d=>d.accept());
+    await a.reload();await expect(notes(a)).toHaveCount(25);
+    await releaseLock(gate);
+    await expect.poll(async()=>JSON.parse(await getRaw(a)||'null')?.project.notes.length).toBe(25);
+    await expect.poll(()=>a.evaluate(k=>Object.keys(localStorage).filter(x=>x.startsWith(k+':pending:')).length,key)).toBe(0);
+  }finally{await context.close();}
+});
+test('closed queued tab leaves its committed data recoverable in the existing menu',async({browser})=>{
+  const context=await browser.newContext({viewport:{width:390,height:844}});
+  const a=await context.newPage(),gate=await context.newPage();
+  try{
+    await open(a);await open(gate);await holdLock(gate);
+    await a.mouse.click(100,450);await expect(notes(a)).toHaveCount(25);
+    await a.close();await releaseLock(gate);
+    const next=await context.newPage();await open(next);
+    await expect(notes(next)).toHaveCount(24);
+    await next.getByRole('button',{name:/^メニュー\(音量/}).click();
+    const download=next.waitForEvent('download');
+    await next.getByRole('button',{name:'退避データ 1 をバックアップ'}).click();
+    expect(JSON.parse(await readFile(await(await download).path(),'utf8')).project.notes).toHaveLength(25);
+    expect(await getRaw(next)).toBe(null);
+  }finally{await context.close();}
+});
+test('lock request rejection does not write without exclusion',async({page})=>{
+  await page.addInitScript(()=>{navigator.locks.request=()=>Promise.reject(new Error('lock denied'));});
+  await page.setViewportSize({width:390,height:844});await open(page);
+  await page.mouse.click(100,450);await expect(notes(page)).toHaveCount(25);
+  await expect(page.getByRole('alert')).toContainText('lock denied');
+  expect(await getRaw(page)).toBe(null);
+  expect(await page.evaluate(k=>Object.keys(localStorage).filter(x=>x.startsWith(k+':pending:')).length,key)).toBe(1);
+});
+test('browser without Web Locks retains the original synchronous storage path with explicit boundary',async({page})=>{
+  await page.addInitScript(()=>Object.defineProperty(navigator,'locks',{value:undefined}));
+  await page.setViewportSize({width:390,height:844});await open(page);
+  await page.mouse.click(100,450);await expect(notes(page)).toHaveCount(25);
+  expect(JSON.parse(await getRaw(page)).project.notes).toHaveLength(25);
+  await page.getByRole('button',{name:/^メニュー\(音量/}).click();
+  await expect(page.getByText('このブラウザは同時保存の排他制御に非対応です。')).toBeVisible();
+});

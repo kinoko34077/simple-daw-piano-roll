@@ -9,17 +9,84 @@ export function readProject() {
     : storedProjectResponse.parse(JSON.parse(raw));
   return { project, updatedAt, raw };
 }
-export function writeProject(project: Project, expectedRaw: string | null, legacy: ReadonlyMap<string,string>): string {
-  // Optimistic guard against stale tabs; never overwrite an observed newer value.
-  // localStorage itself does not implement an atomic compare-and-set.
+// Browser-native exclusion, scoped to this project's canonical storage key.
+// An unavailable API preserves the older synchronous save path. Rejection of
+// an available API is NOT a reason to bypass the lock.
+export const PROJECT_WRITE_LOCK = PROJECT_STORAGE_KEY + ":write";
+const RECOVERY_PREFIX = PROJECT_STORAGE_KEY + ":pending:";
+const RECOVERY_POINTER = PROJECT_STORAGE_KEY + ":pending-current";
+export type PendingSave = { key: string; encoded: string; base: string | null; raw: string };
+export const canLockProject = () => typeof navigator.locks?.request === "function";
+export function withProjectWriteLock(write: () => void): Promise<void> | void {
+  if (canLockProject()) return navigator.locks.request(PROJECT_WRITE_LOCK, write);
+  write();
+}
+export function encodeProject(project: Project, legacy: ReadonlyMap<string,string>): string {
+  return JSON.stringify({ project: validateForSave(project, legacy), updatedAt: new Date().toISOString() });
+}
+// Caller owns the write lock when supported. Compare and write are synchronous
+// inside it; no await or event-loop yield between the two.
+export function writeProject(raw: string, expectedRaw: string | null): string {
   if (localStorage.getItem(PROJECT_STORAGE_KEY) !== expectedRaw)
     throw new Error("別のタブで保存データが変更されました。再読み込み前に現在の編集をバックアップできます。");
-  const raw = JSON.stringify({ project: validateForSave(project, legacy), updatedAt: new Date().toISOString() });
   localStorage.setItem(PROJECT_STORAGE_KEY, raw);
   if (localStorage.getItem(PROJECT_STORAGE_KEY) !== raw)
     throw new Error("保存の競合が発生しました。現在の編集をバックアップしてください。");
   return raw;
 }
+export function newRecoveryKey(): string {
+  return RECOVERY_PREFIX + (typeof crypto.randomUUID === "function" ? crypto.randomUUID() :
+    Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
+}
+function decodePending(key: string, encoded: string): PendingSave | null {
+  if (!key.startsWith(RECOVERY_PREFIX)) return null;
+  try {
+    const p = JSON.parse(encoded);
+    if ((p.base !== null && typeof p.base !== "string") || typeof p.raw !== "string") return null;
+    storedProjectResponse.parse(JSON.parse(p.raw));
+    return { key, encoded, base: p.base, raw: p.raw };
+  } catch { return null; }
+}
+export function stagePending(key: string, base: string | null, raw: string): PendingSave {
+  const encoded = JSON.stringify({ base, raw });
+  localStorage.setItem(key, encoded);
+  // Pointer is only a hint for same-tab reload; the durable copy is local.
+  try { sessionStorage.setItem(RECOVERY_POINTER, key); } catch { /* recovery remains in the menu */ }
+  return { key, encoded, base, raw };
+}
+export function clearPending(p: PendingSave | null) {
+  if (!p) return;
+  try {
+    if (localStorage.getItem(p.key) === p.encoded) localStorage.removeItem(p.key);
+    if (sessionStorage.getItem(RECOVERY_POINTER) === p.key) sessionStorage.removeItem(RECOVERY_POINTER);
+  } catch { /* an already committed copy can be safely ignored on next read */ }
+}
+export function readOwnPending(): PendingSave | null {
+  try {
+    const key = sessionStorage.getItem(RECOVERY_POINTER);
+    if (!key) return null;
+    const raw = localStorage.getItem(key);
+    return raw === null ? null : decodePending(key, raw);
+  } catch { return null; }
+}
+export function listPending(): PendingSave[] {
+  try {
+    const current = localStorage.getItem(PROJECT_STORAGE_KEY);
+    const pending: PendingSave[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(RECOVERY_PREFIX)) continue;
+      const encoded = localStorage.getItem(key);
+      const draft = encoded === null ? null : decodePending(key, encoded);
+      if (draft && draft.raw !== current) pending.push(draft);
+    }
+    return pending;
+  } catch { return []; }
+}
+export function isRecoveryKey(key: string | null): boolean {
+  return key === null || key.startsWith(RECOVERY_PREFIX);
+}
+
 export function readStoredRaw(): string | null {
   try { return localStorage.getItem(PROJECT_STORAGE_KEY); } catch { return null; }
 }
