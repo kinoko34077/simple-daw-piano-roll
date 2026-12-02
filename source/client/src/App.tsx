@@ -2611,10 +2611,10 @@ export function App() {
                         const centsTxt =
                           n.cents !== 0 ? ` ${n.cents > 0 ? "+" : ""}${n.cents}¢` : "";
                         const w = Math.max(1, n.duration * cellW - Math.min(2, n.duration * cellW / 2));
-                        let fs = clamp(Math.floor((rowH - Math.min(3, rowH / 2)) * 0.85), 2, 11);
+                        let fs = clamp(Math.floor((rowH - Math.min(3, rowH / 2)) * 0.85), 6, 11);
                         const fits = (t: string, s: number) => t.length * s * 0.62 <= w - 2;
                         const full = name + centsTxt;
-                        while (fs > 2 && !fits(full, fs)) fs -= 1;
+                        while (fs > 6 && !fits(full, fs)) fs -= 1;
                         let txt = full;
                         if (!fits(txt, fs)) txt = name;
                         if (!fits(txt, fs)) txt = name.replace(/-?\d+$/, "");
