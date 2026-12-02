@@ -346,10 +346,11 @@ export function App() {
     if (!ctx || !master) return;
     const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(midi, cents), o => activeOscRef.current.delete(o));
     const { attack, release } = envelopeTimes(dur);
-    g.gain.setValueAtTime(0.0001, when);
-    g.gain.exponentialRampToValueAtTime(Math.max(0.001, vol), when + attack);
-    g.gain.setValueAtTime(Math.max(0.001, vol), when + dur - release);
-    g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+    const floor = Math.min(0.0001, vol * 0.01);
+    g.gain.setValueAtTime(floor, when);
+    g.gain.exponentialRampToValueAtTime(vol, when + attack);
+    g.gain.setValueAtTime(vol, when + dur - release);
+    g.gain.exponentialRampToValueAtTime(floor, when + dur);
     osc.start(when);
     osc.stop(when + dur);
     activeOscRef.current.add(osc);
@@ -450,7 +451,7 @@ export function App() {
       }
       const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(n.midi, n.cents));
       const t = ctx.currentTime;
-      g.gain.setValueAtTime(0.0001, t);
+      g.gain.setValueAtTime(Math.min(0.0001, level * 0.01), t);
       g.gain.exponentialRampToValueAtTime(level, t + 0.006);
       osc.start();
       scrubVoicesRef.current.set(n.id, { osc, gain: g });

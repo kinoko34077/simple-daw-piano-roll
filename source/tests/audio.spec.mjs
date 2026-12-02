@@ -8,6 +8,7 @@ const project=notes=>({notes,bpm:120,texts:[],strokes:[]});
 test('voice budget is based on overlap, not number of notes',()=>{
   expect(playbackGain(makePlan(project([note(0),note(1,4)]),false,null,0,false))).toBe(.42);
   expect(playbackGain(makePlan(project(Array.from({length:12},(_,i)=>note(i))),false,null,0,true))).toBeCloseTo(.5/12,10);
+  expect(playbackGain(makePlan(project(Array.from({length:1000},(_,i)=>note(i))),false,null,0,false))).toBe(.0005);
   expect(scrubGain(1)).toBe(.22);
   expect(scrubGain(12)).toBeCloseTo(.5/12,10);
 });
@@ -35,4 +36,12 @@ test('audio resume denial leaves editing available and reports retry',async({pag
   await expect(page.getByRole('button',{name:'再生',exact:true})).toBeVisible();
   const notes=page.locator('[data-note-id]');await expect(notes).toHaveCount(24);
   await page.mouse.click(100,450);await expect(notes).toHaveCount(25);
+});
+
+test('static build serves the upstream icon notices',async({request})=>{
+  const r=await request.get('./licenses/lucide.txt');
+  expect(r.ok()).toBeTruthy();
+  const body=await r.text();
+  expect(body).toContain('ISC License');
+  expect(body).toContain('Feather');
 });

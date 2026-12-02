@@ -15,7 +15,7 @@ export function releaseVoice(ctx: BaseAudioContext, voice: Voice, decay: number)
   const t = ctx.currentTime;
   try {
     voice.gain.gain.cancelScheduledValues(t);
-    voice.gain.gain.setTargetAtTime(0.0001, t, decay);
+    voice.gain.gain.setTargetAtTime(0, t, decay);
     voice.osc.stop(t + 0.03);
   } catch { /* already stopped */ }
 }
