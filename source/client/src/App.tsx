@@ -100,6 +100,7 @@ const centColor = (cents: number): string => {
   return best.bg;
 };
 const LONG_PRESS_MS = 450;
+const TOOLBAR_PAN_THRESHOLD = 6; // horizontal displacement, independent of vertical jitter
 const MOVE_THRESHOLD = 10; // px before a press counts as a drag (cancels long-press)
 const EDGE_PX = 56; // edge auto-scroll zone (px from the viewport edge) during drags
 const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
@@ -268,12 +269,12 @@ export function App() {
   const [paletteMin, setPaletteMin] = useState(initialView.paletteMin ?? false);
   // Long-press tooltip (shared by icon-only controls): holding a
   // button still for ~0.5s shows its name + one-liner near it;
-  // releasing hides it and suppresses that press's click.
+  // releasing keeps the name visible briefly and suppresses that press's click.
   const [tip, setTip] = useState<{ text: string; left: number; top: number; above: boolean } | null>(null);
   const tipTimerRef = useRef<number | null>(null);
   const tipStartRef = useRef<{ x: number; y: number } | null>(null);
   const tipSuppressRef = useRef<string | null>(null);
-  const toolbarDragRef = useRef<{ id: number; x: number; y: number; sl: number; mode: "pending" | "pan" | "cancel" } | null>(null);
+  const toolbarDragRef = useRef<{ id: number; x: number; y: number; lastX: number; sc: HTMLElement; panning: boolean } | null>(null);
   const toolbarSuppressClickRef = useRef(false);
 
   const [loop, setLoop] = useState(initialView.loop ?? true);
@@ -904,7 +905,7 @@ export function App() {
     pressTokenRef.current += 1;
     pressStartRef.current = { x: e.clientX, y: e.clientY };
     tapCandidateRef.current = null;
-    if (tool !== "select") completedTapRef.current = null;
+    if (tool !== "select" && tool !== "note") completedTapRef.current = null;
 
     if (tool === "hand") {
       // explicit one-finger pan mode (alternative to two-finger pan)
@@ -1155,12 +1156,12 @@ export function App() {
     tapCandidateRef.current = null;
     if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= MOVE_THRESHOLD) {
       const pos = posFromClient(e.clientX, e.clientY);
+      const previous = completedTapRef.current;
+      const now = performance.now();
+      const double = previous && previous.tool === tap.tool &&
+        previous.noteId === tap.noteId && now - previous.time < 350 &&
+        Math.hypot(tap.x - previous.x, tap.y - previous.y) < 28;
       if (pos && tap.tool === "select") {
-        const previous = completedTapRef.current;
-        const now = performance.now();
-        const double = previous && previous.tool === tap.tool &&
-          previous.noteId === tap.noteId && now - previous.time < 350 &&
-          Math.hypot(tap.x - previous.x, tap.y - previous.y) < 28;
         if (double) {
           if (tap.noteId) deleteNote(tap.noteId);
           else createNoteAt(pos.midi, pos.stepFloat);
@@ -1176,8 +1177,14 @@ export function App() {
         if (dragRef.current?.kind === "pending") {
           createNoteAt(pos.midi, pos.stepFloat);
           dragRef.current = null;
+          completedTapRef.current = null;
+        } else if (tap.noteId && double) {
+          deleteNote(tap.noteId);
+          completedTapRef.current = null;
+          dragRef.current = null;
+        } else {
+          completedTapRef.current = tap.noteId ? { ...tap, time: now } : null;
         }
-        completedTapRef.current = null;
       }
     } else {
       completedTapRef.current = null;
@@ -1217,6 +1224,12 @@ export function App() {
       tipTimerRef.current = null;
       setTip(null);
     }
+    if (id === undefined) {
+      if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = null;
+      tipStartRef.current = null;
+      setTip(null);
+    }
     if (id !== undefined && !pointersRef.current.has(id)) return;
     if (id === undefined) {
       pointersRef.current.clear();
@@ -1241,6 +1254,37 @@ export function App() {
       window.removeEventListener("pointercancel", prune);
       window.removeEventListener("lostpointercapture", prune);
       window.removeEventListener("blur", blur);
+    };
+  }, []);
+
+  // Non-modal settings: clicking another surface closes the popup without
+  // consuming that surface's action. Commit focused BPM input before unmount.
+  const dismissOutside = useEffectEvent((e: PointerEvent) => {
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+    if (!gridRef.current?.contains(target)) completedTapRef.current = null;
+    if (e.isPrimary && tipTimerRef.current !== null && tipStartRef.current === null) {
+      window.clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = null;
+      setTip(null);
+    }
+    if (bpmOpen && !target.closest('[data-popover="bpm"],[data-popover-trigger="bpm"]')) {
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && focused.closest('[data-popover="bpm"]')) focused.blur();
+      setBpmOpen(false);
+    }
+    if (menuOpen && !target.closest('[data-popover="menu"],[data-popover-trigger="menu"]')) setMenuOpen(false);
+    for (const list of [magnetList, centList]) {
+      if (list.clickable && !list.buttonRef.current?.contains(target) && !list.popupRef.current?.contains(target)) list.close();
+    }
+  });
+  useEffect(() => {
+    const outside = (e: PointerEvent) => dismissOutside(e);
+    document.addEventListener("pointerdown", outside, true);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = null;
     };
   }, []);
 
@@ -1332,7 +1376,7 @@ export function App() {
   // Holding an icon-only control still for ~0.5s shows its name + a
   // one-liner in a small tooltip near the button; moving past the
   // shared threshold cancels it (the same stillness rule as every
-  // other long-press), and releasing hides it. When the tooltip was
+  // other long-press), and releasing leaves it visible for one second. When the tooltip was
   // shown, that press's click is suppressed (tipClickGuard), so
   // reading the explanation never triggers the control. Controls with
   // their own press-and-drag lists (magnet magnet, ¢ cents) do NOT use
@@ -1350,11 +1394,17 @@ export function App() {
     }
     return false;
   };
+  const cancelTip = () => {
+    clearTipTimer();
+    tipStartRef.current = null;
+    setTip(null);
+  };
   const tipProps = (key: string, text: string) => ({
     onPointerDown: (e: ReactPointerEvent<HTMLElement>) => {
+      if (!e.isPrimary || e.button !== 0) return;
+      cancelTip();
       tipSuppressRef.current = null;
       tipStartRef.current = { x: e.clientX, y: e.clientY };
-      clearTipTimer();
       const el = e.currentTarget;
       tipTimerRef.current = window.setTimeout(() => {
         tipTimerRef.current = null;
@@ -1372,11 +1422,17 @@ export function App() {
     onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => { if (e.key === "Enter" || e.key === " ") tipSuppressRef.current = null; },
     onPointerMove: (e: ReactPointerEvent<HTMLElement>) => {
       const s = tipStartRef.current;
-      if (s && Math.hypot(e.clientX - s.x, e.clientY - s.y) > MOVE_THRESHOLD) clearTipTimer();
+      if (s && Math.hypot(e.clientX - s.x, e.clientY - s.y) > MOVE_THRESHOLD) cancelTip();
     },
-    onPointerUp: () => { clearTipTimer(); setTip(null); },
-    onPointerCancel: () => { clearTipTimer(); setTip(null); },
-    onPointerLeave: () => { clearTipTimer(); setTip(null); },
+    onPointerUp: () => {
+      clearTipTimer();
+      tipStartRef.current = null;
+      if (tipSuppressRef.current === key) {
+        tipTimerRef.current = window.setTimeout(() => { tipTimerRef.current = null; setTip(null); }, 1000);
+      }
+    },
+    onPointerCancel: cancelTip,
+    onPointerLeave: () => { if (tipStartRef.current) cancelTip(); },
     onContextMenu: (e: ReactMouseEvent<HTMLElement>) => e.preventDefault(),
   });
 
@@ -1386,17 +1442,21 @@ export function App() {
     const drag = toolbarDragRef.current;
     if (!drag || drag.id !== e.pointerId) return;
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-    if (drag.mode === "pending" && Math.hypot(dx, dy) > MOVE_THRESHOLD) {
-      drag.mode = Math.abs(dx) >= Math.abs(dy) ? "pan" : "cancel";
+    if (!drag.panning && (Math.abs(dx) >= TOOLBAR_PAN_THRESHOLD || Math.hypot(dx, dy) > MOVE_THRESHOLD)) {
       toolbarSuppressClickRef.current = true;
-      clearTipTimer(); setTip(null);
+      cancelTip();
+      // Vertical jitter must not permanently lock out a later horizontal drag.
+      if (Math.abs(dx) >= TOOLBAR_PAN_THRESHOLD) drag.panning = true;
     }
-    if (drag.mode === "pan" && scrollRef.current) scrollRef.current.scrollLeft = drag.sl - dx;
+    if (drag.panning) {
+      drag.sc.scrollLeft -= e.clientX - drag.lastX;
+      drag.lastX = e.clientX;
+    }
   };
   const endToolbarPan = (e: ReactPointerEvent<HTMLElement>) => {
     if (toolbarDragRef.current?.id !== e.pointerId) return;
     if (e.type === "pointerup") moveToolbarPan(e);
-    else { toolbarSuppressClickRef.current = true; clearTipTimer(); setTip(null); }
+    else { toolbarSuppressClickRef.current = true; cancelTip(); }
     toolbarDragRef.current = null;
   };
   const toolbarPanProps = {
@@ -1405,9 +1465,12 @@ export function App() {
       toolbarSuppressClickRef.current = false;
       const target = e.target instanceof Element ? e.target : null;
       const button = target?.closest("button");
-      if (!button || button.disabled || button === magnetList.buttonRef.current || button.closest('[role="dialog"],[role="listbox"]')) return;
-      toolbarDragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, sl: scrollRef.current?.scrollLeft ?? 0, mode: "pending" };
-      try { button.setPointerCapture(e.pointerId); } catch { /* native capture unavailable */ }
+      if (!target || button === magnetList.buttonRef.current || target.closest('[role="dialog"],[role="listbox"],input,textarea,select')) return;
+      const sc = target.closest("[data-toolbar-scroll]") ? e.currentTarget : scrollRef.current;
+      if (!sc) return;
+      toolbarDragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, lastX: e.clientX, sc, panning: false };
+      // Capture on the original button to preserve ordinary tap/click semantics.
+      try { (button ?? e.currentTarget).setPointerCapture(e.pointerId); } catch { /* native capture unavailable */ }
     },
     onPointerMoveCapture: moveToolbarPan,
     onPointerUpCapture: endToolbarPan,
@@ -1530,6 +1593,7 @@ export function App() {
               feedback without a note icon on the bar. */}
           <button
             type="button"
+            data-popover-trigger="bpm"
             title="テンポ設定"
             aria-label={`BPM ${project.bpm}(タップで調整)`}
             aria-expanded={bpmOpen}
@@ -1559,6 +1623,7 @@ export function App() {
             </button>
             <button
               type="button"
+              data-popover-trigger="menu"
               title="メニュー"
               aria-label={`メニュー(音量・ズーム・移動・書き出し)${overflowCount ? ` 旧版の終端超過 ${overflowCount}件` : ""}${recoveries.length ? ` 未確定の保存 ${recoveries.length}件` : ""}`}
               aria-expanded={menuOpen}
@@ -1576,6 +1641,7 @@ export function App() {
             <div
               role="dialog"
               aria-label="BPM調整"
+              data-popover="bpm"
               className="absolute left-1.5 top-full z-50 w-64 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-48px-env(safe-area-inset-top,0px))] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
             >
               <p className="mb-2 text-xs font-bold text-[var(--dim)]">BPM(テンポ)</p>
@@ -1677,7 +1743,7 @@ export function App() {
               <IconMagnet size={17} />
               {snapOn && <span className="absolute bottom-0.5 h-1 w-1 rounded-full bg-current" />}
             </button>
-            <span aria-hidden="true" className="max-w-14 truncate font-mono text-[0.625rem] text-[var(--dim)]">
+            <span data-toolbar-scroll aria-hidden="true" className="max-w-14 truncate font-mono text-[0.625rem] text-[var(--dim)]">
               {SNAP_ITEMS[snapIdx]?.label ?? "(none)"}
             </span>
           </span>
@@ -1707,7 +1773,7 @@ export function App() {
 
           {selectedIds.length > 0 && (
             <span className="flex shrink-0 items-center gap-1" role="group" aria-label="選択中のノート操作">
-              <span className="px-1 text-[0.6875rem] text-[var(--dim)]">{selectedIds.length}件</span>
+              <span data-toolbar-scroll className="px-1 text-[0.6875rem] text-[var(--dim)]">{selectedIds.length}件</span>
               {iconBtn("選択ノートをコピー", <IconCopy size={16} />, () => copyNotes(selectedIds))}
               {iconBtn("選択ノートを切り取り", <IconScissors size={16} />, () => { copyNotes(selectedIds); deleteSelected(); })}
               {iconBtn("選択ノートを複製", <IconCopyPlus size={16} />, duplicateSelected)}
@@ -1723,6 +1789,7 @@ export function App() {
           <div
             role="dialog"
             aria-label="メニュー"
+            data-popover="menu"
             className="absolute right-2 top-full z-50 w-72 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-86px-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
           >
             <div className="flex items-center justify-between">
@@ -2656,7 +2723,7 @@ export function App() {
             <h3 className="mt-4 text-sm font-bold text-[#b6f09c]">ノート</h3>
             <ul className="mt-1 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--text)]">
               <li>音域は C-1〜B8(10オクターブ)です。開いた時は中央C(C4)付近が表示されます。</li>
-              <li>ノートツール: タップでノート追加。ドラッグで移動、右端ドラッグで長さ変更。ノートを選ぶと上段の選択操作と下段のセント調整を使えます。</li>
+              <li>ノートツール: タップでノート追加。既存ノートをダブルタップで削除。ドラッグで移動、右端ドラッグで長さ変更。ノートを選ぶと上段の選択操作と下段のセント調整を使えます。</li>
               <li>選択ツール(マウスポインタのアイコン): シングルタップは選択 / 選択解除、ドラッグで範囲選択です。何もない所をダブルタップするとその位置にノートを置き、既にあるノートをダブルタップするとそのノートを消去します。</li>
               <li>長押ししてからドラッグすると範囲選択。一括移動やコピー・切り取り・貼り付けができます。</li>
               <li>試聴音は押している間だけ鳴り、ドラッグ中は今のピッチ+セントに追従します。離すとすぐ止まります(固定長ではありません)。</li>
@@ -2666,7 +2733,7 @@ export function App() {
             <ul className="mt-1 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--text)]">
               <li>2本指ピンチで拡大・縮小できます。ピンチの初めに溜まった動きの横成分と縦成分の比でモードが決まり、そのピンチの間は固定されます: 横が縦の約2倍以上なら横だけ、縦が横の約2倍以上なら縦だけ、同程度(斜めピンチ)なら両軸ともそれぞれの変化率で拡縮します。単軸モードでは他方の縮尺は一切変わりません。判定が付くまではズームは始まりません。中点の移動はスクロール(パン)で、ピンチの中心にある拍・音高は指の下に留まります。ページ全体が拡大されることもありません。</li>
               <li>2本指ドラッグ(間隔ほぼ一定)でロールを縦横にスクロールできます(上下も含みます)。</li>
-              <li>上部の通常ツールボタンを左右にドラッグしても、ロールを横に移動できます。タップや長押し説明とは区別され、磁石の押しっぱなし選択は従来通りです。ツールバー自体を横に送るときはラベルや余白をドラッグします。</li>
+              <li>上部の通常ツールボタンや余白を左右にドラッグしても、ロールを横に移動できます。タップや長押し説明とは区別され、磁石の押しっぱなし選択は従来通りです。ツールバー自体を横に送るときは磁石横の間隔名や選択件数のラベルをドラッグします。</li>
               <li>手ツールを選ぶと1本指ドラッグでも画面移動できます。選択ツール(マウスポインタ)はドラッグで即範囲選択です。</li>
               <li>鍵盤の上を上下にドラッグしても音域を移動できます(ドラッグ中は鍵の音は鳴りません。鳴るのはタップ/長押しの時だけです)。鍵盤の上での2本指ピンチもグリッドと同じ3モード判定です(縦ピンチなら行の高さ、斜めなら両軸)。マウスホイールでも縦スクロール、Shift+ホイールで横スクロール。</li>
               <li>ノートの配置・移動中に画面の端へ寄せると自動でスクロールし、低音・高音の端まで置けます。</li>
@@ -2676,7 +2743,7 @@ export function App() {
             <h3 className="mt-4 text-sm font-bold text-[#5eead4]">編集の補助</h3>
             <ul className="mt-1 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--text)]">
               <li>磁石アイコンがクオンタイズです。押しっぱなしにすると FL Studio 表記のリスト((none) / Step / 1/6 step / 1/4 step / 1/3 step / 1/2 step / 1/6 beat / 1/4 beat / 1/3 beat / 1/2 beat / Beat / Bar)が出るので、そのまま指を滑らせて間隔に合わせ、離すと確定します。選んだ時点で選択中のノートもその間隔へ吸着し直し、以降の配置・移動も吸着します。(none)を選ぶと磁石オフ=吸着なしになります。タップだけで何も選ばなければ現状のままです。磁石の横に現在の間隔が小さく表示されます。</li>
-              <li>アイコンだけの項目は、動かさず長押し(約0.5秒)すると名前と説明がツールチップで出ます。離すと消え、その押下ではボタンの動作はしません(磁石とセントの押しっぱドラッグ選択はリストが優先されます)。</li>
+              <li>アイコンだけの項目は、動かさず長押し(約0.5秒)すると名前と説明がツールチップで出ます。離してから約1秒表示が残り、その押下ではボタンの動作はしません(磁石とセントの押しっぱドラッグ選択はリストが優先されます)。</li>
               <li>照準アイコンで再生追従の ON/OFF。ON の間、再生ヘッドが画面内に収まるよう自動でスクロールします。</li>
               <li>ループ範囲はルーラー両端のハンドル(取っ手)をドラッグして調整します。ルーラーのドラッグ自体はシーク専用で、ループに化けることはありません。新規作成は右上メニューの「ループ範囲を作成」から。開始/終了はメニューの −/＋ ボタンや、ハンドル選択中の矢印キーでも変えられます。</li>
               <li>右上メニューから MIDI書き出しができます。個別セントはMPE参考の複数チャンネルとピッチベンド(±200¢を指定)で保持します。対応音源で読み込んでください。15チャンネルで音高を保持できない重なりは書き出し時に通知します。</li>
@@ -2699,7 +2766,7 @@ export function App() {
             <h3 className="mt-4 text-sm font-bold text-[#5eead4]">再生 / その他</h3>
             <ul className="mt-1 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--text)]">
               <li>シークはルーラー(小節番号の帯)をドラッグ。ドラッグ中はその位置で鳴るはずの音が試聴として流れ、該当ノートが水色の輪郭で光ります。指を離すか位置がノートから外れると即止みます(右上メニューの「スクラブ試聴」で OFF にできます)。音源はサウ波のみです。</li>
-              <li>テンポは最上段の数値をタップして開く BPM 設定で変更します(数値・スライダー)。同じ画面にメトロノームの ON/OFF があります。ON の間は再生に同期して拍ごとにクリック音が鳴り(小節の1拍目は高く強く)、テンポ数値も拍で色が変わります。再生ガイド専用で録音・書き出しには入りません。状態は保存されます。</li>
+              <li>テンポは最上段の数値をタップして開く BPM 設定で変更します(数値・スライダー)。BPM設定やメニューは外側をタップして閉じられます。同じ画面にメトロノームの ON/OFF があります。ON の間は再生に同期して拍ごとにクリック音が鳴り(小節の1拍目は高く強く)、テンポ数値も拍で色が変わります。再生ガイド専用で録音・書き出しには入りません。状態は保存されます。</li>
               <li>元に戻す / やり直しは最上段のバーにあります。</li>
               <li>ノート内の音名/セント表示は、縮小してもフォントが小さくなって残ります(消えません)。完全に消したい時だけ右上メニューの「ノート名/セント表示」を OFF にしてください。</li>
               <li>変更は自動保存されます。</li>
