@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { Project } from "./project";
 import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
@@ -109,6 +109,87 @@ const fmtBeats = (steps: number) => {
   const b = steps / STEPS_PER_BEAT;
   return Number.isInteger(b) ? String(b) : b.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
 };
+
+// Re-render a note only when its geometry, content or visual/keyboard state changes.
+const NoteCell = memo(function NoteCell({ n, cellW, rowH, sel, sounding, scrubbing, tabIndex, showLabels, onKeyDown }: {
+  n: Note; cellW: number; rowH: number; sel: boolean; sounding: boolean; scrubbing: boolean;
+  tabIndex: number; showLabels: boolean;
+  onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>, id: string) => void;
+}) {
+  const shown = visibleDuration(n);
+  const width = Math.max(1, shown * cellW - Math.min(2, shown * cellW / 2));
+  return (
+    <div
+      data-note-id={n.id}
+      role="button"
+      aria-label={`${noteName(n.midi)} ${n.cents}セント 開始${fmtBeats(n.start)}拍 長さ${fmtBeats(n.duration)}拍`}
+      aria-pressed={sel}
+      tabIndex={tabIndex}
+      onKeyDown={(e) => onKeyDown(e, n.id)}
+      className="absolute rounded-[4px] border"
+      style={{
+        left: n.start * cellW + Math.min(1, cellW / 4),
+        top: (TOP_MIDI - n.midi) * rowH + Math.min(1.5, rowH / 4),
+        width,
+        height: Math.max(1, rowH - Math.min(3, rowH / 2)),
+        // The note wears its cents colour (same shared
+        // CENT_DEFS the preset buttons use; 0¢ = the
+        // standard #b6f09c). Selection no longer recolours
+        // the fill — it is the thick border + outer ring
+        // below, so state never hides the cents colour.
+        background: centColor(n.cents),
+        borderColor: sel ? "#e07b00" : "rgba(0,0,0,0.35)",
+        borderWidth: Math.min(sel ? 2 : 1, rowH / 4, Math.max(0.25, shown * cellW / 4)),
+        // State is never colour-only: selection = thick
+        // border + outer ring, sounding (playback) = white
+        // ring + brightness, scrub-audition = teal ring.
+        boxShadow: sel
+          ? "0 0 0 2px rgba(255,180,84,0.55)"
+          : sounding
+            ? "0 0 0 2px #ffffff"
+            : scrubbing
+              ? "0 0 0 2px #5eead4"
+              : undefined,
+        filter: sounding ? "brightness(1.2)" : undefined,
+        zIndex: sel || sounding || scrubbing ? 5 : undefined,
+      }}
+    >
+      {showLabels &&
+        (() => {
+          // The label is NEVER dropped at small zooms:
+          // shrink the font with the row height / note
+          // width first (11px → 6px), then shorten the
+          // text in stages (full → name → pitch class),
+          // and let any remainder overflow the note box
+          // rather than vanish. Only the user's own
+          // labels OFF toggle hides it.
+          const name = noteName(n.midi);
+          const centsTxt =
+            n.cents !== 0 ? ` ${n.cents > 0 ? "+" : ""}${n.cents}¢` : "";
+          const w = width;
+          let fs = clamp(Math.floor((rowH - Math.min(3, rowH / 2)) * 0.85), 6, 11);
+          const fits = (t: string, s: number) => t.length * s * 0.62 <= w - 2;
+          const full = name + centsTxt;
+          while (fs > 6 && !fits(full, fs)) fs -= 1;
+          let txt = full;
+          if (!fits(txt, fs)) txt = name;
+          if (!fits(txt, fs)) txt = name.replace(/-?\d+$/, "");
+          return (
+            <span
+              className="pointer-events-none absolute left-0 top-0 whitespace-nowrap px-[2px] font-mono font-bold text-black/80"
+              style={{
+                fontSize: fs,
+                lineHeight: `${Math.max(rowH - Math.min(3, rowH / 2), fs)}px`,
+                textShadow: "0 0 2px rgba(255,255,255,0.35)",
+              }}
+            >
+              {txt}
+            </span>
+          );
+        })()}
+    </div>
+  );
+});
 
 type Drag =
   | {
@@ -546,6 +627,16 @@ export function App() {
     );
   };
   const liveSelIds = selRect ? notesInRect(selRect).map((n) => n.id) : null;
+  const onNoteKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>, id: string) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); setSelectedIds([id]); setPrimaryId(id); setSelectedTextId(null); setSheetDismissedFor(null); }
+    else if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)) {
+      e.preventDefault(); e.stopPropagation();
+      const d = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
+      const sorted = [...project.notes].sort((a,b) => e.key === "ArrowUp" || e.key === "ArrowDown" ? b.midi-a.midi || a.start-b.start : a.start-b.start || b.midi-a.midi);
+      const next = sorted[sorted.findIndex(x=>x.id===id)+d];
+      if (next) { setSelectedIds([next.id]); setPrimaryId(next.id); Array.from(gridRef.current?.querySelectorAll<HTMLElement>("[data-note-id]") ?? []).find(x=>x.dataset.noteId===next.id)?.focus(); }
+    }
+  }, [project.notes]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const liveSet = new Set(liveSelIds ?? []);
   const scrubSet = useMemo(() => new Set(scrubIds), [scrubIds]);
@@ -2024,94 +2115,14 @@ export function App() {
               )}
 
               {/* notes */}
-              {project.notes.map((n) => {
-                const shown = visibleDuration(n);
-                const sel = selectedSet.has(n.id) || liveSet.has(n.id);
-                const scrubbing = scrubSet.has(n.id);
-                const sounding =
-                  playing && playStep >= n.start && playStep < n.start + n.duration;
-                return (
-                  <div
-                    key={n.id}
-                    data-note-id={n.id}
-                    role="button"
-                    aria-label={`${noteName(n.midi)} ${n.cents}セント 開始${fmtBeats(n.start)}拍 長さ${fmtBeats(n.duration)}拍`}
-                    aria-pressed={sel}
-                    tabIndex={primaryId === n.id || (!primaryId && project.notes[0]?.id === n.id) ? 0 : -1}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); setSelectedIds([n.id]); setPrimaryId(n.id); setSelectedTextId(null); setSheetDismissedFor(null); }
-                      else if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)) {
-                        e.preventDefault(); e.stopPropagation();
-                        const d = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
-                        const sorted = [...project.notes].sort((a,b) => e.key === "ArrowUp" || e.key === "ArrowDown" ? b.midi-a.midi || a.start-b.start : a.start-b.start || b.midi-a.midi);
-                        const next = sorted[sorted.findIndex(x=>x.id===n.id)+d];
-                        if (next) { setSelectedIds([next.id]); setPrimaryId(next.id); Array.from(gridRef.current?.querySelectorAll<HTMLElement>("[data-note-id]") ?? []).find(x=>x.dataset.noteId===next.id)?.focus(); }
-                      }
-                    }}
-                    className="absolute rounded-[4px] border"
-                    style={{
-                      left: n.start * cellW + Math.min(1, cellW / 4),
-                      top: (TOP_MIDI - n.midi) * rowH + Math.min(1.5, rowH / 4),
-                      width: Math.max(1, shown * cellW - Math.min(2, shown * cellW / 2)),
-                      height: Math.max(1, rowH - Math.min(3, rowH / 2)),
-                      // The note wears its cents colour (same shared
-                      // CENT_DEFS the preset buttons use; 0¢ = the
-                      // standard #b6f09c). Selection no longer recolours
-                      // the fill — it is the thick border + outer ring
-                      // below, so state never hides the cents colour.
-                      background: centColor(n.cents),
-                      borderColor: sel ? "#e07b00" : "rgba(0,0,0,0.35)",
-                      borderWidth: Math.min(sel ? 2 : 1, rowH / 4, Math.max(0.25, shown * cellW / 4)),
-                      // State is never colour-only: selection = thick
-                      // border + outer ring, sounding (playback) = white
-                      // ring + brightness, scrub-audition = teal ring.
-                      boxShadow: sel
-                        ? "0 0 0 2px rgba(255,180,84,0.55)"
-                        : sounding
-                          ? "0 0 0 2px #ffffff"
-                          : scrubbing
-                            ? "0 0 0 2px #5eead4"
-                            : undefined,
-                      filter: sounding ? "brightness(1.2)" : undefined,
-                      zIndex: sel || sounding || scrubbing ? 5 : undefined,
-                    }}
-                  >
-                    {showLabels &&
-                      (() => {
-                        // The label is NEVER dropped at small zooms:
-                        // shrink the font with the row height / note
-                        // width first (11px → 6px), then shorten the
-                        // text in stages (full → name → pitch class),
-                        // and let any remainder overflow the note box
-                        // rather than vanish. Only the user's own
-                        // labels OFF toggle hides it.
-                        const name = noteName(n.midi);
-                        const centsTxt =
-                          n.cents !== 0 ? ` ${n.cents > 0 ? "+" : ""}${n.cents}¢` : "";
-                        const w = Math.max(1, shown * cellW - Math.min(2, shown * cellW / 2));
-                        let fs = clamp(Math.floor((rowH - Math.min(3, rowH / 2)) * 0.85), 6, 11);
-                        const fits = (t: string, s: number) => t.length * s * 0.62 <= w - 2;
-                        const full = name + centsTxt;
-                        while (fs > 6 && !fits(full, fs)) fs -= 1;
-                        let txt = full;
-                        if (!fits(txt, fs)) txt = name;
-                        if (!fits(txt, fs)) txt = name.replace(/-?\d+$/, "");
-                        return (
-                          <span
-                            className="pointer-events-none absolute left-0 top-0 whitespace-nowrap px-[2px] font-mono font-bold text-black/80"
-                            style={{
-                              fontSize: fs,
-                              lineHeight: `${Math.max(rowH - Math.min(3, rowH / 2), fs)}px`,
-                              textShadow: "0 0 2px rgba(255,255,255,0.35)",
-                            }}
-                          >
-                            {txt}
-                          </span>
-                        );
-                      })()}
-                  </div>
-                );
-              })}
+              {project.notes.map((n) => (
+                <NoteCell key={n.id} n={n} cellW={cellW} rowH={rowH}
+                  sel={selectedSet.has(n.id) || liveSet.has(n.id)}
+                  sounding={playing && playStep >= n.start && playStep < n.start + n.duration}
+                  scrubbing={scrubSet.has(n.id)}
+                  tabIndex={primaryId === n.id || (!primaryId && project.notes[0]?.id === n.id) ? 0 : -1}
+                  showLabels={showLabels} onKeyDown={onNoteKeyDown} />
+              ))}
 
               {/* drag readout: pitch + cents (move) or length (resize) at
                   the current drag position */}
