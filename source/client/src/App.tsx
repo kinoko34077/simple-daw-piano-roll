@@ -846,7 +846,7 @@ export function App() {
 
   // One pointer lifetime for the complete roll, including keys and memo overlays.
   const registerRollPointer = (e: React.PointerEvent, capture: HTMLElement): boolean => {
-    if (e.pointerType === "mouse" && e.button !== 0) return false;
+    if (toolbarDragRef.current || (e.pointerType === "mouse" && e.button !== 0)) return false;
     const points = pointersRef.current;
     if (points.has(e.pointerId)) return false;
     points.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1209,6 +1209,14 @@ export function App() {
   // must abandon an unfinished edit and stop any held audition.
   const abandonRollRef = useRef<(id?: number) => void>(() => {});
   abandonRollRef.current = (id?: number) => {
+    const toolbarDrag = toolbarDragRef.current;
+    if (toolbarDrag && (id === undefined || toolbarDrag.id === id)) {
+      toolbarDragRef.current = null;
+      toolbarSuppressClickRef.current = true;
+      if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = null;
+      setTip(null);
+    }
     if (id !== undefined && !pointersRef.current.has(id)) return;
     if (id === undefined) {
       pointersRef.current.clear();
@@ -1393,7 +1401,7 @@ export function App() {
   };
   const toolbarPanProps = {
     onPointerDownCapture: (e: ReactPointerEvent<HTMLElement>) => {
-      if (toolbarDragRef.current || !e.isPrimary || e.button !== 0) return;
+      if (toolbarDragRef.current || pointersRef.current.size > 0 || !e.isPrimary || e.button !== 0) return;
       toolbarSuppressClickRef.current = false;
       const target = e.target instanceof Element ? e.target : null;
       const button = target?.closest("button");
