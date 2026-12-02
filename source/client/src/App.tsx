@@ -1262,6 +1262,12 @@ export function App() {
   const dismissOutside = useEffectEvent((e: PointerEvent) => {
     const target = e.target instanceof Element ? e.target : null;
     if (!target) return;
+    if (!gridRef.current?.contains(target)) completedTapRef.current = null;
+    if (e.isPrimary && tipTimerRef.current !== null && tipStartRef.current === null) {
+      window.clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = null;
+      setTip(null);
+    }
     if (bpmOpen && !target.closest('[data-popover="bpm"],[data-popover-trigger="bpm"]')) {
       const focused = document.activeElement;
       if (focused instanceof HTMLElement && focused.closest('[data-popover="bpm"]')) focused.blur();
@@ -1275,7 +1281,11 @@ export function App() {
   useEffect(() => {
     const outside = (e: PointerEvent) => dismissOutside(e);
     document.addEventListener("pointerdown", outside, true);
-    return () => document.removeEventListener("pointerdown", outside, true);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = null;
+    };
   }, []);
 
   // ---------- keyboard ----------
