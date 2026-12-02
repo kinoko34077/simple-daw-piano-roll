@@ -1944,13 +1944,14 @@ export function App() {
             <button
               type="button"
               title="メニュー"
-              aria-label="メニュー(音量・ズーム・移動・書き出し)"
+              aria-label={`メニュー(音量・ズーム・移動・書き出し)${overflowCount ? ` 旧版の終端超過 ${overflowCount}件` : ""}`}
               aria-expanded={menuOpen}
               {...tipProps("menu", "メニュー(音量・ズーム・移動・書き出し)")}
               onClick={() => { if (tipClickGuard("menu")) return; setMenuOpen((v) => !v); setBpmOpen(false); }}
-              className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface2)] text-base font-bold text-[var(--text)]"
+              className="relative flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface2)] text-base font-bold text-[var(--text)]"
             >
               <IconMenuDots size={18} />
+              {overflowCount > 0 && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#ffb454] px-0.5 text-[10px] text-black">!</span>}
             </button>
           </span>
 
@@ -2261,6 +2262,10 @@ export function App() {
             <p className="mt-3 text-xs text-[var(--dim)]">
               ノート {project.notes.length} 件 / メモ {project.strokes.length + project.texts.length} 件 ・ {saveState}{viewSaveFailed ? " / 表示設定の保存失敗" : ""}
             </p>
+            {overflowCount > 0 && <div role="status" className="mt-1 rounded bg-[var(--surface)] p-2 text-xs text-[#ffb454]">
+              旧版の終端超過 {overflowCount}件：元の音価を保持。移動または右端で修正できます。
+              <button type="button" onClick={backup} className="ml-1 underline">バックアップ</button>
+            </div>}
             {saveError && <div role="alert" className="text-xs mt-1 text-red-300">{saveError} <button type="button" onClick={backup} className="underline">編集データをバックアップ</button></div>}
 
             <div className="mt-3 flex gap-2 border-t border-[var(--border)] pt-3">
@@ -2312,10 +2317,6 @@ export function App() {
         </div>
       )}
 
-      {overflowCount > 0 && <div role="status" className="shrink-0 flex items-center gap-2 bg-[var(--surface2)] px-2 py-1 text-xs text-[#ffb454]">
-        <span className="flex-1">旧版の終端超過 {overflowCount}件：元の音価を保持。移動または右端で修正できます。</span>
-        <button type="button" onClick={backup} className="shrink-0 rounded bg-[var(--surface)] px-2">バックアップ</button>
-      </div>}
       {audioError && <div role="status" className="shrink-0 bg-[var(--surface2)] px-2 py-1 text-xs text-red-300">音声を開始できませんでした。再生または試聴を再試行してください。</div>}
 
       {/* piano roll */}

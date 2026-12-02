@@ -7,8 +7,8 @@ type Edit = { kind: Kind; before: Project };
 type Update = Project | ((p: Project) => Project);
 const empty = (): Project => ({ bpm: 120, notes: [], strokes: [], texts: [] });
 const read = () => {
-  try { return { ...readProject(), error: false }; }
-  catch { return { project: empty(), updatedAt: null, raw: null, error: true }; }
+  try { const next = readProject(); return { ...next, legacy: legacyGeometry(next.project), error: false }; }
+  catch { return { project: empty(), updatedAt: null, raw: null, legacy: new Map<string,string>(), error: true }; }
 };
 const same = (a: Project,b: Project) => a === b ||
   (a.bpm === b.bpm && a.notes === b.notes && a.strokes === b.strokes && a.texts === b.texts);
@@ -23,7 +23,7 @@ export function useProjectState() {
   const committedRef = useRef(project);
   const savedRef = useRef(project);
   const rawRef = useRef(initial.raw);
-  const legacyRef = useRef(legacyGeometry(initial.project));
+  const legacyRef = useRef(initial.legacy);
   const loaded = useRef(!initial.error);
   const active = useRef<Edit | null>(null);
   const history = useRef<{past:Project[];future:Project[]}>({past:[],future:[]});
@@ -91,7 +91,7 @@ export function useProjectState() {
   const reload = () => {
     const next=read();
     if (next.error) { setLoadError(true); return; }
-    active.current=null; loaded.current=true; rawRef.current=next.raw; legacyRef.current=legacyGeometry(next.project);
+    active.current=null; loaded.current=true; rawRef.current=next.raw; legacyRef.current=next.legacy;
     committedRef.current=next.project; savedRef.current=next.project;
     history.current={past:[],future:[]}; publish(next.project); sync();
     setLoadError(false); setSaveError(null); setSaveState("読み込み完了");
