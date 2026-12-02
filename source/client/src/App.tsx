@@ -7,7 +7,7 @@ import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry } from "./timeline";
 import { makePlan, positionAt, eventsIn, envelopeTimes, type Plan } from "./playback";
 import { createVoice, releaseVoice, playbackGain, scrubGain, type Voice } from "./audio";
-import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, type Note } from "./edit";
+import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, noteAt, lastWhere, type Note } from "./edit";
 import {
   IconCheck,
   IconChevronDown,
@@ -737,7 +737,8 @@ export function App() {
   const deleteNote = (id: string) => {
     setProject((p) => ({ ...p, notes: p.notes.filter((n) => n.id !== id) }));
     setSelectedIds((ids) => ids.filter((x) => x !== id));
-    if (primaryId === id) setPrimaryId(null);
+    setPrimaryId(cur => cur === id ? selectedIds.find(other => other !== id &&
+      projectRef.current.notes.some(n => n.id === other)) ?? null : cur);
   };
   // Cents edits from the inspector apply to every selected note.
   const applyCents = (cents: number) => {
@@ -809,7 +810,7 @@ export function App() {
   const pruneSelectionTo = (p: Project) => {
     const ids = new Set(p.notes.map(n => n.id));
     setSelectedIds((selected) => selected.filter(id => ids.has(id)));
-    setPrimaryId((cur) => (cur && ids.has(cur) ? cur : null));
+    setPrimaryId(cur => cur && ids.has(cur) ? cur : selectedIds.find(id => ids.has(id)) ?? null);
     setSelectedTextId((cur) => (cur && p.texts.some((t) => t.id === cur) ? cur : null));
   };
   const undo = () => { const p=undoProject(); if (p) pruneSelectionTo(p); };
@@ -1028,27 +1029,21 @@ export function App() {
   };
 
   const eraseAt = (x: number, y: number, stepFloat: number, midi: number) => {
-    setProject((p) => {
-      const noteHit = [...p.notes].reverse().find(
-        (n) => midi === n.midi && stepFloat >= n.start && stepFloat < n.start + n.duration,
-      );
-      if (noteHit) return { ...p, notes: p.notes.filter((n) => n.id !== noteHit.id) };
-      const textHit = [...p.texts].reverse().find((t) => {
-        const tx = t.x * STEPS_PER_BEAT * cellW;
-        const ty = (TOP_MIDI + 1 - t.y) * rowH;
-        return Math.abs(x - tx) < 90 && Math.abs(y - ty) < 16;
-      });
-      if (textHit) return { ...p, texts: p.texts.filter((t) => t.id !== textHit.id) };
-      const strokeHit = p.strokes.find((s) =>
-        s.points.some((pt) => {
-          const px = pt.x * STEPS_PER_BEAT * cellW;
-          const py = (TOP_MIDI + 1 - pt.y) * rowH;
-          return Math.hypot(px - x, py - y) < 12;
-        }),
-      );
-      if (strokeHit) return { ...p, strokes: p.strokes.filter((s) => s.id !== strokeHit.id) };
-      return p;
+    const p = projectRef.current;
+    const hit = noteAt(p.notes, midi, stepFloat);
+    if (hit) { deleteNote(hit.id); return; }
+    // Hidden annotations cannot be targeted by the visible eraser.
+    if (!showMemos) return;
+    const textHit = lastWhere(p.texts, t => {
+      const tx = t.x * STEPS_PER_BEAT * cellW;
+      const ty = (TOP_MIDI + 1 - t.y) * rowH;
+      return Math.abs(x - tx) < 90 && Math.abs(y - ty) < 16;
     });
+    if (textHit) { deleteText(textHit.id); return; }
+    const strokeHit = p.strokes.find(s => s.points.some(pt =>
+      Math.hypot(pt.x * STEPS_PER_BEAT * cellW - x, (TOP_MIDI + 1 - pt.y) * rowH - y) < 12
+    ));
+    if (strokeHit) setProject(current => ({ ...current, strokes: current.strokes.filter(s => s.id !== strokeHit.id) }));
   };
 
   const createNoteAt = (midi: number, stepFloat: number, dragEnd?: number): Note => {
@@ -1293,7 +1288,7 @@ export function App() {
     pressTokenRef.current += 1;
     pressStartRef.current = { x: e.clientX, y: e.clientY };
     tapCandidateRef.current = null;
-    if (tool !== "note" && tool !== "select") completedTapRef.current = null;
+    if (tool !== "select") completedTapRef.current = null;
 
     if (tool === "hand") {
       // explicit one-finger pan mode (alternative to two-finger pan)
@@ -1307,9 +1302,7 @@ export function App() {
       return;
     }
     if (tool === "select") {
-      const hit = [...projectRef.current.notes].reverse().find(
-        (n) => pos.midi === n.midi && pos.stepFloat >= n.start && pos.stepFloat < n.start + n.duration,
-      );
+      const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat);
       tapCandidateRef.current = { tool, x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
       // drag immediately draws the range-selection rectangle
       dragRef.current = { kind: "select", x0: pos.x, y0: pos.y };
@@ -1339,9 +1332,7 @@ export function App() {
       return;
     }
     // note tool
-    const hit = [...project.notes].reverse().find(
-      (n) => pos.midi === n.midi && pos.stepFloat >= n.start && pos.stepFloat < n.start + n.duration,
-    );
+    const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat);
 
     tapCandidateRef.current = { tool: "note", x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
 
@@ -1554,13 +1545,13 @@ export function App() {
     const tap = tapCandidateRef.current;
     tapCandidateRef.current = null;
     if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= MOVE_THRESHOLD) {
-      const previous = completedTapRef.current;
       const pos = posFromClient(e.clientX, e.clientY);
-      const now = performance.now();
-      const double = previous && previous.tool === tap.tool &&
-        previous.noteId === tap.noteId && now - previous.time < 350 &&
-        Math.hypot(tap.x - previous.x, tap.y - previous.y) < 28;
       if (pos && tap.tool === "select") {
+        const previous = completedTapRef.current;
+        const now = performance.now();
+        const double = previous && previous.tool === tap.tool &&
+          previous.noteId === tap.noteId && now - previous.time < 350 &&
+          Math.hypot(tap.x - previous.x, tap.y - previous.y) < 28;
         if (double) {
           if (tap.noteId) deleteNote(tap.noteId);
           else createNoteAt(pos.midi, pos.stepFloat);
@@ -1786,6 +1777,7 @@ export function App() {
       {...tipProps(`tool-${t}`, label)}
       onClick={() => {
         if (tipClickGuard(`tool-${t}`)) return;
+        if (t !== tool) completedTapRef.current = null;
         setTool(t);
         setConfirmClear(null);
       }}

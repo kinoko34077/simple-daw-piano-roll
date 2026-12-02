@@ -9,6 +9,16 @@ type SnapMode = "floor" | "round" | "ceil";
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const EPS = GEOMETRY_EPS;
 
+// Reverse hit order matches the existing topmost-first edit contract.
+export function lastWhere<T>(items: T[], predicate: (item: T) => boolean): T | undefined {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item !== undefined && predicate(item)) return item;
+  }
+}
+export function noteAt(notes: Note[], midi: number, step: number): Note | undefined {
+  return lastWhere(notes, n => n.midi === midi && step >= n.start && step < n.start + n.duration);
+}
 export function mapChanged<T>(items: T[], map: (value: T) => T): T[] {
   let next: T[] | undefined;
   for (const [i, item] of items.entries()) {
