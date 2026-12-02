@@ -336,3 +336,86 @@ test('V04 placement drag continues extending a note as right edge scrolls',async
     expect(n[0].start+n[0].duration).toBeLessThanOrEqual(128);
   }finally{await context.close();}
 });
+
+
+test('UI baseline is enlarged at phone width without overflowing the transport or changing score geometry',async({page})=>{
+  await page.setViewportSize({width:390,height:844});
+  await open(page);
+  const top=page.locator('[data-roll-pan-toolbar]').first();
+  const tool=page.getByRole('button',{name:'ツール: ノート',exact:true});
+  const play=page.getByRole('button',{name:'再生',exact:true});
+  const width=await grid(page).evaluate(e=>e.clientWidth);
+  expect((await tool.boundingBox()).width).toBeCloseTo(35.2,0);
+  expect((await play.boundingBox()).height).toBeCloseTo(39.6,0);
+  for(const w of [390,320]){
+    await page.setViewportSize({width:w,height:844});
+    await expect.poll(()=>top.evaluate(e=>e.scrollWidth<=e.clientWidth+1)).toBe(true);
+    const menu=page.getByRole('button',{name:/^メニュー\(音量/}),b=await menu.boundingBox();
+    expect(b.x+b.width).toBeLessThanOrEqual(w+1);
+    await menu.click();await expect(menu).toHaveAttribute('aria-expanded','true');await menu.click();
+    expect(await grid(page).evaluate(e=>e.clientWidth)).toBe(width);
+  }
+});
+
+test('toolbar mouse and real touch drags pan horizontally without activating tools or transport',async({browser})=>{
+  const {context,page,send,get}=await touchFixture(browser,{sl:200});
+  try{
+    const roll=page.locator('.roll-scroll').last(),pos=()=>roll.evaluate(e=>({x:e.scrollLeft,y:e.scrollTop}));
+    const original=await pos(),notesBefore=await get();
+    const menu=page.getByRole('button',{name:/^メニュー\(音量/});
+    const mb=await menu.boundingBox(),p={id:11,x:Math.round(mb.x+mb.width/2),y:Math.round(mb.y+mb.height/2)};
+    await send('touchStart',[p]);await send('touchMove',[{...p,x:p.x-85}]);await send('touchEnd',[]);
+    await expect.poll(async()=> (await pos()).x).toBeGreaterThan(original.x+70);
+    expect((await pos()).y).toBe(original.y);
+    await expect(menu).toHaveAttribute('aria-expanded','false');
+    const select=page.getByRole('button',{name:/^ツール: 選択/}),b=await select.boundingBox();
+    const after=await pos();
+    await page.mouse.move(b.x+b.width/2,b.y+b.height/2);await page.mouse.down();
+    await page.mouse.move(b.x+b.width/2+75,b.y+b.height/2,{steps:5});await page.mouse.up();
+    await expect.poll(async()=> (await pos()).x).toBeLessThan(after.x-60);
+    await expect(select).toHaveAttribute('aria-pressed','false');
+    const stationary=await pos();await select.click();await expect(select).toHaveAttribute('aria-pressed','true');
+    expect(await pos()).toEqual(stationary);
+    expect(await get()).toEqual(notesBefore);
+  }finally{await context.close();}
+});
+
+test('explicit cents commit is retained for new notes, cancellation and selection do not overwrite it',async({browser})=>{
+  const {context,page,get,anchor}=await touchFixture(browser,{sl:0});
+  try{
+    const tool=page.getByRole('button',{name:'ツール: ノート',exact:true});
+    await expect(tool).toHaveAttribute('data-input-cents','0');
+    await anchor.click();
+    const preset=page.getByRole('button',{name:/^セントプリセット 現在/});
+    await preset.press('Enter');await page.locator('[data-cent="50"]').click();
+    await expect.poll(async()=> (await get())[0].cents).toBe(50);
+    await expect(tool).toHaveAttribute('data-input-cents','50');
+    const a=await anchor.boundingBox();
+    await page.mouse.click(a.x+145,a.y-40);
+    await expect.poll(async()=> (await get()).length).toBe(2);
+    expect((await get())[1].cents).toBe(50);
+    const value=page.getByRole('button',{name:/^セント \+50¢/});
+    await value.click();
+    const field=page.getByRole('spinbutton',{name:'セント調整 (¢)'});
+    await field.fill('-25');await field.press('Escape');
+    await expect(tool).toHaveAttribute('data-input-cents','50');
+    await value.click();await field.fill('-25');await field.press('Enter');
+    await expect(tool).toHaveAttribute('data-input-cents','-25');
+    await expect.poll(async()=> (await get())[1].cents).toBe(-25);
+    await anchor.click();await expect(tool).toHaveAttribute('data-input-cents','-25');
+    await page.mouse.move(a.x+72,a.y-80);await page.mouse.down();
+    await page.mouse.move(a.x+108,a.y-80,{steps:4});await page.mouse.up();
+    await expect.poll(async()=> (await get()).length).toBe(3);
+    expect((await get())[2].cents).toBe(-25);
+    await page.getByRole('button',{name:/^ツール: 選択/}).click();
+    await page.mouse.dblclick(a.x+40,a.y-120);
+    await expect.poll(async()=> (await get()).length).toBe(4);
+    expect((await get())[3].cents).toBe(-25);
+    await expect.poll(()=>page.evaluate(()=>JSON.parse(localStorage.getItem('jianyi-daw-pianororu:view')).inputCents)).toBe(-25);
+    await page.reload();await expect(tool).toHaveAttribute('data-input-cents','-25');
+    await anchor.click();
+    await page.getByRole('button',{name:/^セント \+50¢/}).click();
+    await field.fill('0');await field.press('Enter');
+    await expect(tool).toHaveAttribute('data-input-cents','0');
+  }finally{await context.close();}
+});
