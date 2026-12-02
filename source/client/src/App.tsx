@@ -162,8 +162,6 @@ type Drag =
       offPitch: number;
       x0: number;
       y0: number;
-      origStart: number;
-      origMidi: number;
       lastDS: number;
       lastDM: number;
       group: Note[];
@@ -1508,8 +1506,6 @@ export function App() {
           offPitch: pos.pitchFloat - hit.midi,
           x0: pos.x,
           y0: pos.y,
-          origStart: hit.start,
-          origMidi: hit.midi,
           lastDS: 0,
           lastDM: 0,
           group,
@@ -2858,12 +2854,7 @@ export function App() {
                       type="button"
                       aria-label="このノートを複製"
                       onClick={() => {
-                        const end = clamp(menuNote.start + menuNote.duration, 0, TOTAL_STEPS - 1);
-                        placeCopies(
-                          [{ midi: menuNote.midi, start: menuNote.start, duration: menuNote.duration, cents: menuNote.cents }],
-                          menuNote.start,
-                          end,
-                        );
+                        placeCopies([menuNote], menuNote.start + menuNote.duration);
                         setNoteMenuId(null);
                       }}
                       className="flex-1 rounded-md bg-[var(--surface)] px-2 py-1.5 text-xs"
