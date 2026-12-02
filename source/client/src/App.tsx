@@ -41,7 +41,6 @@ import {
   IconTrash,
   IconType,
   IconUndo,
-  IconVolume,
   IconX,
 } from "./icons";
 
@@ -150,6 +149,9 @@ export function App() {
   const [scrubAudition, setScrubAudition] = useState(initialView.scrubAudition ?? true);
   const [scrubIds, setScrubIds] = useState<string[]>([]);
   const [bpmOpen, setBpmOpen] = useState(false);
+  const [bpmDraft, setBpmDraft] = useState<string | null>(null);
+  const bpmCancelRef = useRef(false);
+  const centCancelRef = useRef(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [primaryId, setPrimaryId] = useState<string | null>(null);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
@@ -166,7 +168,15 @@ export function App() {
   // for; the cents editor is a thin bottom bar shown only while a note is
   // selected (and dismissible per note without losing the selection).
   const [helpOpen, setHelpOpen] = useState(false);
+  const helpCloseRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (!helpOpen) return;
+    const previous = document.activeElement as HTMLElement | null;
+    helpCloseRef.current?.focus();
+    return () => previous?.focus();
+  }, [helpOpen]);
   const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => { if (!menuOpen) setConfirmClear(null); }, [menuOpen]);
   const [sheetDismissedFor, setSheetDismissedFor] = useState<string | null>(null);
   // Cents bar interactions. The cents value shown next to the pitch IS
   // the editor: tapping it swaps it in place for a numeric input
@@ -199,6 +209,15 @@ export function App() {
   const magnetPopRef = useRef<HTMLDivElement | null>(null);
   const magnetGestureRef = useRef<number | null>(null);
   const magnetSuppressClickRef = useRef(0);
+  useEffect(() => { if (centPopClick) centPopRef.current?.querySelector<HTMLElement>('[aria-selected="true"],[role="option"]')?.focus(); }, [centPopClick]);
+  useEffect(() => { if (magnetPopClick) magnetPopRef.current?.querySelector<HTMLElement>('[aria-selected="true"],[role="option"]')?.focus(); }, [magnetPopClick]);
+  const listKeys = (e: React.KeyboardEvent<HTMLElement>, columns: number) => {
+    const keys: Record<string,number> = {ArrowLeft:-1,ArrowRight:1,ArrowUp:-columns,ArrowDown:columns};
+    const delta = keys[e.key]; if (delta === undefined) return;
+    const options = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="option"]'));
+    const i = options.indexOf(document.activeElement as HTMLElement);
+    if (i >= 0 && options.length) { e.preventDefault(); options[(i+delta+options.length)%options.length]?.focus(); }
+  };
   // Metronome on/off (persisted with the view state).
   const [metroOn, setMetroOn] = useState(initialView.metro ?? false);
   // Pen colour palette panel (floating over the roll's top-right):
@@ -247,7 +266,7 @@ export function App() {
   // Loop-range edge handles on the ruler: the ONLY way an edge moves is
   // by dragging its handle (or the menu steppers). The ruler drag itself
   // is seek/scrub only — it can never morph into a loop edit.
-  const loopHandleRef = useRef<{ edge: "start" | "end" } | null>(null);
+  const loopHandleRef = useRef<{ edge: "start" | "end"; id: number; offset: number; before: { start: number; end: number } } | null>(null);
   // Where the current single-finger press started; any long-press timer
   // is cancelled the moment the pointer moves past MOVE_THRESHOLD from
   // here, shared by every long-press judgement (notes, empty cells).
@@ -779,7 +798,8 @@ export function App() {
   };
   const commitCentDraft = () => {
     const v = Math.round(Number(centDraft));
-    if (Number.isFinite(v)) applyCents(clamp(v, -100, 100));
+    if (!centCancelRef.current && centDraft.trim() && Number.isFinite(v)) applyCents(clamp(v, -100, 100));
+    centCancelRef.current = false;
     setCentEditingId(null);
   };
   const deleteSelected = () => {
@@ -906,9 +926,9 @@ export function App() {
     // current interval untouched.
     if (v !== null) applySnapItem(v);
   };
-  const magnetClick = () => {
+  const magnetClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
     // Click-mode (keyboard / no-drag mouse): toggle the clickable list.
-    if (Date.now() - magnetSuppressClickRef.current < 600) {
+    if (e.detail !== 0 && Date.now() - magnetSuppressClickRef.current < 600) {
       magnetSuppressClickRef.current = 0;
       return;
     }
@@ -1642,8 +1662,18 @@ export function App() {
   // ---------- keyboard ----------
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) return;
+      if (target?.closest("input,textarea,select,[contenteditable=true]")) return;
+      if (e.key === "Escape") {
+        if (helpOpen) { setHelpOpen(false); e.preventDefault(); return; }
+        if (menuOpen) { setMenuOpen(false); e.preventDefault(); return; }
+        if (bpmOpen) { setBpmOpen(false); e.preventDefault(); return; }
+        if (centPopClick) { setCentPopOpen(false); setCentPopClick(false); centBtnRef.current?.focus(); e.preventDefault(); return; }
+        if (magnetPopClick) { setMagnetPopOpen(false); setMagnetPopClick(false); magnetBtnRef.current?.focus(); e.preventDefault(); return; }
+      }
+      if (helpOpen || menuOpen || bpmOpen || centPopClick || magnetPopClick || target?.closest("[aria-modal=true]")) return;
+      if (e.code === "Space" && target?.closest("button,[role=button],[role=option]")) return;
       const mod = e.ctrlKey || e.metaKey;
       if (e.code === "Space") {
         e.preventDefault();
@@ -1755,6 +1785,7 @@ export function App() {
         tipSuppressRef.current = key;
       }, 520);
     },
+    onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => { if (e.key === "Enter" || e.key === " ") tipSuppressRef.current = null; },
     onPointerMove: (e: ReactPointerEvent<HTMLElement>) => {
       const s = tipStartRef.current;
       if (s && Math.hypot(e.clientX - s.x, e.clientY - s.y) > MOVE_THRESHOLD) clearTipTimer();
@@ -1920,7 +1951,7 @@ export function App() {
             <div
               role="dialog"
               aria-label="BPM調整"
-              className="absolute left-1.5 top-full z-50 w-64 max-w-[calc(100vw-1rem)] rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
+              className="absolute left-1.5 top-full z-50 w-64 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-48px-env(safe-area-inset-top,0px))] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
             >
               <p className="mb-2 text-xs font-bold text-[var(--dim)]">BPM(テンポ)</p>
               <div className="flex items-center gap-2">
@@ -1931,10 +1962,11 @@ export function App() {
                   step="any"
                   min={BPM_MIN}
                   max={BPM_MAX}
-                  value={project.bpm}
-                  onFocus={() => beginEdit("bpm")}
-                  onBlur={() => finishEdit("bpm")}
-                  onChange={(e) => setProject((p) => ({ ...p, bpm: clamp(Number(e.target.value) || 120, BPM_MIN, BPM_MAX) }))}
+                  value={bpmDraft ?? project.bpm}
+                  onFocus={() => { bpmCancelRef.current = false; setBpmDraft(String(project.bpm)); }}
+                  onBlur={(e) => { const raw = e.currentTarget.value; const v = Number(raw); if (!bpmCancelRef.current && raw.trim() && Number.isFinite(v)) setProject(p => ({ ...p, bpm: clamp(v, BPM_MIN, BPM_MAX) })); setBpmDraft(null); bpmCancelRef.current = false; }}
+                  onChange={(e) => setBpmDraft(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { bpmCancelRef.current = true; e.stopPropagation(); e.currentTarget.blur(); } }}
                   className="w-16 rounded-md bg-[var(--surface)] px-1 py-1.5 text-center font-mono text-[var(--text)]"
                 />
                 <button type="button" aria-label="BPMを上げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm + 1, BPM_MIN, BPM_MAX) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconPlus size={16} /></button>
@@ -2071,7 +2103,7 @@ export function App() {
           <div
             role="dialog"
             aria-label="メニュー"
-            className="absolute right-2 top-full z-50 w-72 max-w-[calc(100vw-1rem)] rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
+            className="absolute right-2 top-full z-50 w-72 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-86px-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
           >
             <div className="flex items-center justify-between">
               <span className="text-sm font-bold">メニュー</span>
@@ -2360,21 +2392,28 @@ export function App() {
                       aria-valuenow={val}
                       aria-valuetext={`${fmtBeats(val)}拍`}
                       className="absolute top-0 z-10 flex h-full touch-none items-center justify-center"
-                      style={{ left: x - 14, width: 28, cursor: "ew-resize" }}
+                      style={{ left: (() => {
+                        const start = clamp(loopRange.start * cellW - 14, 0, Math.max(0, gridW - 56));
+                        const end = clamp(loopRange.end * cellW - 14, start + 28, Math.max(start + 28, gridW - 28));
+                        return edge === "start" ? start : end;
+                      })(), width: 28, cursor: "ew-resize" }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
-                        loopHandleRef.current = { edge };
+                        const parent = (e.currentTarget as HTMLElement).parentElement;
+                        if (!parent || loopHandleRef.current) return;
+                        loopHandleRef.current = { edge, id: e.pointerId, offset: e.clientX - parent.getBoundingClientRect().left - x, before: { ...loopRange } };
                       }}
                       onPointerMove={(e) => {
-                        if (loopHandleRef.current?.edge !== edge) return;
+                        if (loopHandleRef.current?.edge !== edge || loopHandleRef.current.id !== e.pointerId) return;
                         const parent = (e.currentTarget as HTMLElement).parentElement;
                         if (!parent) return;
                         const rect = parent.getBoundingClientRect();
-                        moveEdge(clamp(Math.round((e.clientX - rect.left) / cellW), 0, TOTAL_STEPS));
+                        moveEdge(clamp(Math.round((e.clientX - rect.left - loopHandleRef.current.offset) / cellW), 0, TOTAL_STEPS));
                       }}
-                      onPointerUp={() => { loopHandleRef.current = null; }}
-                      onPointerCancel={() => { loopHandleRef.current = null; }}
+                      onPointerUp={(e) => { if (loopHandleRef.current?.id === e.pointerId) loopHandleRef.current = null; }}
+                      onPointerCancel={(e) => { const drag = loopHandleRef.current; if (drag?.id === e.pointerId) { loopHandleRef.current = null; setLoopRange(drag.before); } }}
+                      onLostPointerCapture={(e) => { const drag = loopHandleRef.current; if (drag?.id === e.pointerId) { loopHandleRef.current = null; setLoopRange(drag.before); } }}
                       onKeyDown={(e) => {
                         const d = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
                         if (!d) return;
@@ -2570,6 +2609,20 @@ export function App() {
                   <div
                     key={n.id}
                     data-note-id={n.id}
+                    role="button"
+                    aria-label={`${noteName(n.midi)} ${n.cents}セント 開始${fmtBeats(n.start)}拍 長さ${fmtBeats(n.duration)}拍`}
+                    aria-pressed={sel}
+                    tabIndex={primaryId === n.id || (!primaryId && project.notes[0]?.id === n.id) ? 0 : -1}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); setSelectedIds([n.id]); setPrimaryId(n.id); setSelectedTextId(null); setSheetDismissedFor(null); }
+                      else if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)) {
+                        e.preventDefault(); e.stopPropagation();
+                        const d = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
+                        const sorted = [...project.notes].sort((a,b) => e.key === "ArrowUp" || e.key === "ArrowDown" ? b.midi-a.midi || a.start-b.start : a.start-b.start || b.midi-a.midi);
+                        const next = sorted[sorted.findIndex(x=>x.id===n.id)+d];
+                        if (next) { setSelectedIds([next.id]); setPrimaryId(next.id); Array.from(gridRef.current?.querySelectorAll<HTMLElement>("[data-note-id]") ?? []).find(x=>x.dataset.noteId===next.id)?.focus(); }
+                      }
+                    }}
                     className="absolute rounded-[4px] border"
                     style={{
                       left: n.start * cellW + Math.min(1, cellW / 4),
@@ -2722,21 +2775,7 @@ export function App() {
                       削除
                     </button>
                   </div>
-                  <div className="mt-1.5 flex items-center gap-1">
-                    <span className="text-[11px] text-[var(--dim)]">セント</span>
-                    {[-33, -10, 0, 50].map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        aria-label={`このノートのセントを${c}に設定`}
-                        onClick={() => updateNote(menuNote.id, { cents: c })}
-                        style={{ background: centColor(c) }}
-                        className={`rounded-md px-2 py-1 font-mono text-[11px] text-black ${menuNote.cents === c ? "font-bold shadow-[inset_0_0_0_2px_rgba(0,0,0,0.6)]" : ""}`}
-                      >
-                        {c > 0 ? `+${c}` : c}
-                      </button>
-                    ))}
-                  </div>
+                  <button type="button" aria-label="このノートのセント調整を開く" onClick={() => { setSelectedIds([menuNote.id]); setPrimaryId(menuNote.id); setSheetDismissedFor(null); setNoteMenuId(null); }} className="mt-1.5 w-full rounded-md bg-[var(--surface)] px-2 py-1.5 text-xs">セント調整</button>
                 </div>
               )}
 
@@ -2752,9 +2791,7 @@ export function App() {
                       autoFocus
                       value={t.text}
                       placeholder="メモを入力"
-                      onChange={(e) =>
-                        setProject((p) => ({ ...p, texts: p.texts.map((x) => (x.id === t.id ? { ...x, text: e.target.value } : x)) }))
-                      }
+                      onChange={(e) => updateText(t.id, { text: e.target.value })}
                       onFocus={() => beginEdit("text")}
                       onBlur={() => { finishEdit("text"); setEditingTextId(null); }}
                       onKeyDown={(e) => {
@@ -2895,10 +2932,10 @@ export function App() {
         <div
           role="dialog"
           aria-label={`セント調整 ${noteName(selectedNote.midi)}`}
-          className="fixed inset-x-0 bottom-0 z-40 border-t border-[#ffb454]/40 bg-[#1d1a12] px-2 pt-1 pb-safe shadow-2xl"
+          className="relative z-40 shrink-0 border-t border-[#ffb454]/40 bg-[#1d1a12] px-1 pt-1 pb-safe shadow-2xl"
         >
-          <div className="flex h-8 items-center gap-1">
-            <span className="shrink-0 font-mono text-sm font-bold text-[#ffb454]">
+          <div className="flex h-8 min-w-0 items-center gap-px">
+            <span className="shrink-0 font-mono text-[10px] font-bold text-[#ffb454]">
               {noteName(selectedNote.midi)}
             </span>
             {centEditingId === selectedNote.id ? (
@@ -2915,46 +2952,35 @@ export function App() {
                 onBlur={commitCentDraft}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
-                  if (e.key === "Escape") setCentEditingId(null);
+                  if (e.key === "Escape") { centCancelRef.current = true; e.stopPropagation(); e.currentTarget.blur(); }
                 }}
                 onFocus={(e) => e.target.select()}
-                className="w-14 shrink-0 rounded-md bg-[var(--surface2)] px-1 py-0.5 text-center font-mono text-sm text-[var(--text)]"
+                className="w-10 min-w-0 shrink-0 rounded-md bg-[var(--surface2)] px-0.5 py-0.5 text-center font-mono text-[10px] text-[var(--text)]"
               />
             ) : (
               <button
                 type="button"
                 aria-label={`セント ${selectedNote.cents > 0 ? `+${selectedNote.cents}` : selectedNote.cents}¢(タップでその場で編集)`}
-                onClick={() => { setCentDraft(String(selectedNote.cents)); setCentEditingId(selectedNote.id); }}
-                className="shrink-0 rounded-md px-1 py-0.5 font-mono text-sm font-bold text-[#ffb454] underline decoration-dotted underline-offset-4"
+                onClick={() => { centCancelRef.current = false; setCentDraft(String(selectedNote.cents)); setCentEditingId(selectedNote.id); }}
+                className="shrink-0 rounded-md px-0.5 py-0.5 font-mono text-[10px] font-bold text-[#ffb454] underline decoration-dotted underline-offset-4"
               >
                 {selectedNote.cents > 0 ? `+${selectedNote.cents}` : selectedNote.cents}¢
               </button>
             )}
-            <span className="shrink-0 font-mono text-[11px] text-[var(--dim)]" aria-label={`周波数 ${freqOf(selectedNote.midi, selectedNote.cents).toFixed(1)}ヘルツ`}>
+            <span className="shrink-0 font-mono text-[10px] text-[var(--dim)]" aria-label={`周波数 ${freqOf(selectedNote.midi, selectedNote.cents).toFixed(1)}ヘルツ`}>
               {Math.round(freqOf(selectedNote.midi, selectedNote.cents))}Hz
             </span>
             {selectedIds.length > 1 && (
-              <span className="shrink-0 text-[11px] text-[var(--dim)]">{selectedIds.length}件</span>
+              <span className="hidden shrink-0 text-[10px] text-[var(--dim)] min-[420px]:inline">{selectedIds.length}件</span>
             )}
-            <span className="ml-auto flex shrink-0 items-center gap-0.5" role="group" aria-label="選択ノートの移調と移動">
-              <button type="button" aria-label="選択ノートを1オクターブ下げる" {...tipProps("tr-12", "移調: 1オクターブ下げる")} onClick={() => { if (tipClickGuard("tr-12")) return; transposeSelected(-12); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronsDown size={15} /></button>
-              <button type="button" aria-label="選択ノートを半音下げる" {...tipProps("tr-1", "移調: 半音下げる")} onClick={() => { if (tipClickGuard("tr-1")) return; transposeSelected(-1); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronDown size={15} /></button>
-              <button type="button" aria-label="選択ノートを半音上げる" {...tipProps("tr1", "移調: 半音上げる")} onClick={() => { if (tipClickGuard("tr1")) return; transposeSelected(1); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronUp size={15} /></button>
-              <button type="button" aria-label="選択ノートを1オクターブ上げる" {...tipProps("tr12", "移調: 1オクターブ上げる")} onClick={() => { if (tipClickGuard("tr12")) return; transposeSelected(12); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronsUp size={15} /></button>
-              <button type="button" aria-label="選択ノートを左へ移動" {...tipProps("nv-1", "移動: 左へ(グリッド1つ分)")} onClick={() => { if (tipClickGuard("nv-1")) return; nudgeSelected(-1); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronLeft size={15} /></button>
-              <button type="button" aria-label="選択ノートを右へ移動" {...tipProps("nv1", "移動: 右へ(グリッド1つ分)")} onClick={() => { if (tipClickGuard("nv1")) return; nudgeSelected(1); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronRight size={15} /></button>
+            <span className="ml-auto flex shrink-0 items-center gap-px" role="group" aria-label={`選択ノート${selectedIds.length}件の移調と移動`}>
+              <button type="button" aria-label="選択ノートを1オクターブ下げる" {...tipProps("tr-12", "移調: 1オクターブ下げる")} onClick={() => { if (tipClickGuard("tr-12")) return; transposeSelected(-12); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronsDown size={15} /></button>
+              <button type="button" aria-label="選択ノートを半音下げる" {...tipProps("tr-1", "移調: 半音下げる")} onClick={() => { if (tipClickGuard("tr-1")) return; transposeSelected(-1); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronDown size={15} /></button>
+              <button type="button" aria-label="選択ノートを半音上げる" {...tipProps("tr1", "移調: 半音上げる")} onClick={() => { if (tipClickGuard("tr1")) return; transposeSelected(1); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronUp size={15} /></button>
+              <button type="button" aria-label="選択ノートを1オクターブ上げる" {...tipProps("tr12", "移調: 1オクターブ上げる")} onClick={() => { if (tipClickGuard("tr12")) return; transposeSelected(12); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronsUp size={15} /></button>
+              <button type="button" aria-label="選択ノートを左へ移動" {...tipProps("nv-1", "移動: 左へ(グリッド1つ分)")} onClick={() => { if (tipClickGuard("nv-1")) return; nudgeSelected(-1); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronLeft size={15} /></button>
+              <button type="button" aria-label="選択ノートを右へ移動" {...tipProps("nv1", "移動: 右へ(グリッド1つ分)")} onClick={() => { if (tipClickGuard("nv1")) return; nudgeSelected(1); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronRight size={15} /></button>
             </span>
-            <button
-              type="button"
-              aria-label="選択ノートを試聴(押している間だけ鳴ります)"
-              onPointerDown={() => startPreview(selectedNote.midi, selectedNote.cents)}
-              onPointerUp={stopPreview}
-              onPointerLeave={stopPreview}
-              onPointerCancel={stopPreview}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm"
-            >
-              <IconVolume size={16} />
-            </button>
             <button
               type="button"
               aria-label="選択ノートを削除"
@@ -2963,7 +2989,7 @@ export function App() {
                 if (tipClickGuard("del-note")) return;
                 deleteSelected();
               }}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm"
+              className="flex h-8 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm"
             >
               <IconTrash size={16} />
             </button>
@@ -2975,7 +3001,7 @@ export function App() {
                 if (tipClickGuard("close-cents")) return;
                 setSheetDismissedFor(selectedNote.id);
               }}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm text-[var(--text)]"
+              className="flex h-8 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm text-[var(--text)]"
             >
               <IconX size={16} />
             </button>
@@ -2991,12 +3017,12 @@ export function App() {
               onPointerUp={centPressEnd}
               onPointerCancel={centPressEnd}
               onLostPointerCapture={centPressEnd}
-              onClick={() => {
+              onClick={(e) => {
                 // A pointer press-drag already opened/closed the list
                 // via the gesture handlers; the click that follows it
                 // must not reopen it. A click with no gesture (keyboard)
                 // toggles the clickable list instead.
-                if (Date.now() - centSuppressClickRef.current < 600) {
+                if (e.detail !== 0 && Date.now() - centSuppressClickRef.current < 600) {
                   centSuppressClickRef.current = 0;
                   return;
                 }
@@ -3013,6 +3039,7 @@ export function App() {
                 ref={centPopRef}
                 role="listbox"
                 aria-label="セントプリセット一覧"
+                onKeyDown={(e) => listKeys(e, 2)}
                 className="absolute bottom-full left-0 z-50 mb-1 w-48 rounded-xl border border-[#ffb454]/40 bg-[#1d1a12] p-1 shadow-2xl"
               >
                 {/* 2 columns × 5 rows: left = positives descending,
@@ -3027,16 +3054,19 @@ export function App() {
                     const isHi = centHi === c;
                     const isCur = selectedNote.cents === c;
                     return (
-                      <div
+                      <button
+                        type="button"
                         key={c}
                         data-cent={c}
                         role="option"
+                        tabIndex={centPopClick ? 0 : -1}
                         aria-selected={isCur}
                         onClick={() => {
                           if (!centPopClick) return;
                           applyCents(c);
                           setCentPopOpen(false);
                           setCentPopClick(false);
+                          centBtnRef.current?.focus();
                         }}
                         style={{ background: d.bg }}
                         className={`flex h-10 items-center justify-center rounded-lg font-mono text-black ${
@@ -3048,7 +3078,7 @@ export function App() {
                         }`}
                       >
                         {c > 0 ? `+${c}` : c}¢
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
@@ -3080,7 +3110,7 @@ export function App() {
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pb-2">
             <span className="text-sm font-bold" style={{ color: selectedText.color }}>テキストメモ</span>
-            <input
+            {editingTextId !== selectedText.id && <input
               aria-label="テキストメモ内容"
               type="text"
               value={selectedText.text}
@@ -3089,7 +3119,7 @@ export function App() {
               placeholder="メモの文字を入力"
               onChange={(e) => updateText(selectedText.id, { text: e.target.value })}
               className="min-w-44 flex-1 rounded-md bg-[var(--surface2)] px-2 py-2 text-[var(--text)]"
-            />
+            />}
             <button
               type="button"
               aria-label="メモ編集を閉じる"
@@ -3141,6 +3171,7 @@ export function App() {
           ref={magnetPopRef}
           role="listbox"
           aria-label="クオンタイズ一覧(FL Studio表記)"
+          onKeyDown={(e) => listKeys(e, 1)}
           className="fixed z-[65] w-44 rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-1 shadow-2xl"
           style={{ left: magnetAnchor.left, top: magnetAnchor.top }}
         >
@@ -3148,18 +3179,21 @@ export function App() {
             const isHi = magnetHi === i;
             const isCur = snapIdx === i;
             return (
-              <div
+              <button
+                type="button"
                 key={it.label}
                 data-snap={i}
                 role="option"
+                tabIndex={magnetPopClick ? 0 : -1}
                 aria-selected={isCur}
                 onClick={() => {
                   if (!magnetPopClick) return;
                   applySnapItem(i);
                   setMagnetPopOpen(false);
                   setMagnetPopClick(false);
+                  magnetBtnRef.current?.focus();
                 }}
-                className={`flex h-9 items-center justify-between rounded-lg px-2.5 font-mono text-[13px] text-[var(--text)] ${
+                className={`flex h-9 w-full items-center justify-between rounded-lg px-2.5 font-mono text-[13px] text-[var(--text)] ${
                   isHi
                     ? "bg-[#5eead4] font-bold text-black"
                     : isCur
@@ -3169,7 +3203,7 @@ export function App() {
               >
                 <span>{it.label}</span>
                 {isCur && <IconCheck size={12} />}
-              </div>
+              </button>
             );
           })}
         </div>
@@ -3201,6 +3235,7 @@ export function App() {
             role="dialog"
             aria-modal="true"
             aria-label="操作説明"
+            onKeyDown={(e) => { if (e.key === "Tab") { e.preventDefault(); helpCloseRef.current?.focus(); } }}
             className="max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl bg-[var(--surface)] p-4 pb-safe shadow-2xl sm:rounded-2xl"
           >
             <div className="flex items-center justify-between">
@@ -3208,6 +3243,7 @@ export function App() {
               <button
                 type="button"
                 aria-label="ヘルプを閉じる"
+                ref={helpCloseRef}
                 onClick={() => setHelpOpen(false)}
                 className="flex items-center gap-1 rounded-md bg-[var(--surface2)] px-3 py-1.5 text-sm text-[var(--text)]"
               >
