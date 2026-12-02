@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Project } from "./project";
+import { legacyGeometry, type Project } from "./project";
 import { PROJECT_STORAGE_KEY, readProject, writeProject, downloadProjectBackup } from "./api";
 
 type Kind = "gesture" | "text" | "bpm" | "bpm-slider";
@@ -23,6 +23,7 @@ export function useProjectState() {
   const committedRef = useRef(project);
   const savedRef = useRef(project);
   const rawRef = useRef(initial.raw);
+  const legacyRef = useRef(legacyGeometry(initial.project));
   const loaded = useRef(!initial.error);
   const active = useRef<Edit | null>(null);
   const history = useRef<{past:Project[];future:Project[]}>({past:[],future:[]});
@@ -32,7 +33,7 @@ export function useProjectState() {
   const save = (p: Project) => {
     if (!loaded.current || p === savedRef.current) return;
     try {
-      rawRef.current = writeProject(p, rawRef.current);
+      rawRef.current = writeProject(p, rawRef.current, legacyRef.current);
       savedRef.current = p;
       setSaveState("端末内に保存済み");
       setSaveError(null);
@@ -90,7 +91,7 @@ export function useProjectState() {
   const reload = () => {
     const next=read();
     if (next.error) { setLoadError(true); return; }
-    active.current=null; loaded.current=true; rawRef.current=next.raw;
+    active.current=null; loaded.current=true; rawRef.current=next.raw; legacyRef.current=legacyGeometry(next.project);
     committedRef.current=next.project; savedRef.current=next.project;
     history.current={past:[],future:[]}; publish(next.project); sync();
     setLoadError(false); setSaveError(null); setSaveState("読み込み完了");
