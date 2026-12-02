@@ -3,7 +3,7 @@ import { SNAP_ITEMS } from "./edit";
 import type { Range } from "./playback";
 
 export const VIEW_LS_KEY = "jianyi-daw-pianororu:view";
-export const CELL_MIN = 6, CELL_MAX = 48, ROW_MIN = 10, ROW_MAX = 40;
+export const CELL_MIN = 1, CELL_MAX = 48, ROW_MIN = 1, ROW_MAX = 40;
 export type ViewState = {
   cellW?: number; rowH?: number; sl?: number; st?: number; metro?: boolean; paletteMin?: boolean; snapIdx?: number;
   followPlay?: boolean; showLabels?: boolean; scrubAudition?: boolean; showMemos?: boolean; loop?: boolean; loopRange?: Range | null; volume?: number;

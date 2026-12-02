@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { Project } from "./project";
 import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
@@ -210,7 +210,7 @@ export function App() {
   const [tip, setTip] = useState<{ text: string; left: number; top: number; above: boolean } | null>(null);
   const tipTimerRef = useRef<number | null>(null);
   const tipStartRef = useRef<{ x: number; y: number } | null>(null);
-  const tipSuppressRef = useRef<{ key: string; t: number } | null>(null);
+  const tipSuppressRef = useRef<string | null>(null);
 
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(initialView.loop ?? true);
@@ -274,7 +274,7 @@ export function App() {
   // pinch/pan state machine as the grid (pinchRef / panRef), so a pinch
   // on the keys zooms row height with the pitch under the midpoint
   // anchored, sharing the one rowH state with the grid.
-  const keyDragRef = useRef<{ y: number; st: number; scrolling: boolean } | null>(null);
+  const keyDragRef = useRef<{ x: number; y: number; st: number; scrolling: boolean } | null>(null);
   const scrollSaveTimerRef = useRef<number | null>(null);
 
 
@@ -922,6 +922,25 @@ export function App() {
     }
   };
 
+  const pendingViewScrollRef = useRef<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const target = pendingViewScrollRef.current, sc = scrollRef.current;
+    if (!target || !sc) return;
+    pendingViewScrollRef.current = null;
+    sc.scrollLeft = target.left;
+    sc.scrollTop = target.top;
+  }, [cellW, rowH]);
+  const applyView = (w: number, h: number, left: number, top: number) => {
+    const target = { left: Math.max(0, left), top: Math.max(0, top) };
+    if (w === cellW && h === rowH) {
+      const sc = scrollRef.current;
+      if (sc) { sc.scrollLeft = target.left; sc.scrollTop = target.top; }
+      return;
+    }
+    pendingViewScrollRef.current = target;
+    setCellW(w);
+    setRowH(h);
+  };
   const scrollToStep = (step: number, midiCenter?: number) => {
     const sc = scrollRef.current;
     if (!sc) return;
@@ -933,8 +952,8 @@ export function App() {
   const zoomToFit = () => {
     const sc = scrollRef.current;
     if (!sc) return;
-    const viewW = Math.max(120, sc.clientWidth - KEY_W - 8);
-    const viewH = Math.max(120, sc.clientHeight - RULER_H - 8);
+    const viewW = Math.max(1, sc.clientWidth - KEY_W - 8);
+    const viewH = Math.max(1, sc.clientHeight - RULER_H - 8);
     const ns = project.notes;
     const s0 = ns.length ? Math.min(...ns.map((n) => n.start)) : 0;
     const s1 = ns.length ? Math.max(...ns.map((n) => n.start + n.duration)) : TOTAL_STEPS;
@@ -942,19 +961,11 @@ export function App() {
     const mHi = ns.length ? Math.max(...ns.map((n) => n.midi)) : TOP_MIDI;
     const nw = clamp(viewW / Math.max(1, s1 - s0), CELL_MIN, CELL_MAX);
     const nh = clamp(viewH / Math.max(1, mHi - mLo + 1), ROW_MIN, ROW_MAX);
-    setCellW(nw);
-    setRowH(nh);
-    window.setTimeout(() => {
-      const sc2 = scrollRef.current;
-      if (!sc2) return;
-      sc2.scrollLeft = Math.max(0, s0 * nw - 4);
-      sc2.scrollTop = Math.max(0, (TOP_MIDI - mHi) * nh - 4);
-    }, 60);
+    applyView(nw, nh, s0 * nw - 4, (TOP_MIDI - mHi) * nh - 4);
   };
   const resetView = () => {
-    setCellW(18);
-    setRowH(20);
-    window.setTimeout(() => scrollToStep(0, 60), 60);
+    const height = scrollRef.current?.clientHeight ?? 0;
+    applyView(18, 20, 0, (TOP_MIDI - 60) * 20 - height / 2 + RULER_H);
   };
 
   // Loop ranges are created from an explicit control (the … menu), never
@@ -1719,8 +1730,7 @@ export function App() {
     }
   };
   const tipClickGuard = (key: string) => {
-    const s = tipSuppressRef.current;
-    if (s && s.key === key && Date.now() - s.t < 800) {
+    if (tipSuppressRef.current === key) {
       tipSuppressRef.current = null;
       return true;
     }
@@ -1728,6 +1738,7 @@ export function App() {
   };
   const tipProps = (key: string, text: string) => ({
     onPointerDown: (e: ReactPointerEvent<HTMLElement>) => {
+      tipSuppressRef.current = null;
       tipStartRef.current = { x: e.clientX, y: e.clientY };
       clearTipTimer();
       const el = e.currentTarget;
@@ -1741,7 +1752,7 @@ export function App() {
           top: above ? r.top - 6 : r.bottom + 6,
           above,
         });
-        tipSuppressRef.current = { key, t: Date.now() };
+        tipSuppressRef.current = key;
       }, 520);
     },
     onPointerMove: (e: ReactPointerEvent<HTMLElement>) => {
@@ -1885,7 +1896,8 @@ export function App() {
               title="ヘルプ"
               aria-label="ヘルプ(操作説明を開く)"
               aria-expanded={helpOpen}
-              onClick={() => { setHelpOpen(true); setMenuOpen(false); setBpmOpen(false); }}
+              {...tipProps("help", "ヘルプ(操作説明を開く)")}
+              onClick={() => { if (tipClickGuard("help")) return; setHelpOpen(true); setMenuOpen(false); setBpmOpen(false); }}
               className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--surface2)] text-sm font-bold text-[var(--text)]"
             >
               <IconInfo size={17} />
@@ -1895,7 +1907,8 @@ export function App() {
               title="メニュー"
               aria-label="メニュー(音量・ズーム・移動・書き出し)"
               aria-expanded={menuOpen}
-              onClick={() => { setMenuOpen((v) => !v); setBpmOpen(false); }}
+              {...tipProps("menu", "メニュー(音量・ズーム・移動・書き出し)")}
+              onClick={() => { if (tipClickGuard("menu")) return; setMenuOpen((v) => !v); setBpmOpen(false); }}
               className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface2)] text-base font-bold text-[var(--text)]"
             >
               <IconMenuDots size={18} />
@@ -2408,7 +2421,7 @@ export function App() {
                 // single finger: audition the key under the finger
                 const rect = el.getBoundingClientRect();
                 const idx = clamp(Math.floor((e.clientY - rect.top) / rowH), 0, ROWS - 1);
-                keyDragRef.current = { y: e.clientY, st: scrollRef.current?.scrollTop ?? 0, scrolling: false };
+                keyDragRef.current = { x: e.clientX, y: e.clientY, st: scrollRef.current?.scrollTop ?? 0, scrolling: false };
                 startPreview(TOP_MIDI - idx, 0);
               }}
               onPointerMove={(e) => {
@@ -2416,7 +2429,7 @@ export function App() {
                 const kd = keyDragRef.current;
                 if (!kd) return;
                 const dy = e.clientY - kd.y;
-                if (!kd.scrolling && Math.abs(dy) > 8) {
+                if (!kd.scrolling && Math.hypot(e.clientX - kd.x, dy) > 8) {
                   // recognised as a scroll drag: silence the keys for the
                   // rest of this drag — cut the note that just started
                   // and never start another one while crossing keys
@@ -2444,7 +2457,7 @@ export function App() {
                     className={`flex w-full touch-none items-center justify-end border-b border-r pr-1.5 font-mono text-[10px] ${
                       black ? "border-[#0b0e13] bg-[#23262b] text-[#9aa4b0]" : "border-[#c9ced6] bg-[#e8eaed] text-[#333]"
                     } ${midi % 12 === 0 ? "font-bold" : ""}`}
-                    style={{ height: rowH, minHeight: rowH }}
+                    style={{ height: rowH, minHeight: rowH, fontSize: Math.min(10, rowH * 0.8), lineHeight: `${rowH}px`, overflow: "hidden" }}
                   >
                     {midi % 12 === 0 || rowH >= 26 ? noteName(midi) : ""}
                   </button>
@@ -2559,10 +2572,10 @@ export function App() {
                     data-note-id={n.id}
                     className="absolute rounded-[4px] border"
                     style={{
-                      left: n.start * cellW + 1,
-                      top: (TOP_MIDI - n.midi) * rowH + 1.5,
-                      width: Math.max(6, n.duration * cellW - 2),
-                      height: rowH - 3,
+                      left: n.start * cellW + Math.min(1, cellW / 4),
+                      top: (TOP_MIDI - n.midi) * rowH + Math.min(1.5, rowH / 4),
+                      width: Math.max(1, n.duration * cellW - Math.min(2, n.duration * cellW / 2)),
+                      height: Math.max(1, rowH - Math.min(3, rowH / 2)),
                       // The note wears its cents colour (same shared
                       // CENT_DEFS the preset buttons use; 0¢ = the
                       // standard #b6f09c). Selection no longer recolours
@@ -2570,7 +2583,7 @@ export function App() {
                       // below, so state never hides the cents colour.
                       background: centColor(n.cents),
                       borderColor: sel ? "#e07b00" : "rgba(0,0,0,0.35)",
-                      borderWidth: sel ? 2 : 1,
+                      borderWidth: Math.min(sel ? 2 : 1, rowH / 4, Math.max(0.25, n.duration * cellW / 4)),
                       // State is never colour-only: selection = thick
                       // border + outer ring, sounding (playback) = white
                       // ring + brightness, scrub-audition = teal ring.
@@ -2597,11 +2610,11 @@ export function App() {
                         const name = noteName(n.midi);
                         const centsTxt =
                           n.cents !== 0 ? ` ${n.cents > 0 ? "+" : ""}${n.cents}¢` : "";
-                        const w = Math.max(6, n.duration * cellW - 2);
-                        let fs = clamp(Math.floor((rowH - 3) * 0.66), 6, 11);
+                        const w = Math.max(1, n.duration * cellW - Math.min(2, n.duration * cellW / 2));
+                        let fs = clamp(Math.floor((rowH - Math.min(3, rowH / 2)) * 0.85), 2, 11);
                         const fits = (t: string, s: number) => t.length * s * 0.62 <= w - 2;
                         const full = name + centsTxt;
-                        while (fs > 6 && !fits(full, fs)) fs -= 1;
+                        while (fs > 2 && !fits(full, fs)) fs -= 1;
                         let txt = full;
                         if (!fits(txt, fs)) txt = name;
                         if (!fits(txt, fs)) txt = name.replace(/-?\d+$/, "");
@@ -2610,7 +2623,7 @@ export function App() {
                             className="pointer-events-none absolute left-0 top-0 whitespace-nowrap px-[2px] font-mono font-bold text-black/80"
                             style={{
                               fontSize: fs,
-                              lineHeight: `${Math.max(rowH - 3, fs + 1)}px`,
+                              lineHeight: `${Math.max(rowH - Math.min(3, rowH / 2), fs)}px`,
                               textShadow: "0 0 2px rgba(255,255,255,0.35)",
                             }}
                           >
