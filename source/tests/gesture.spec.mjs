@@ -30,7 +30,7 @@ test('cancelled preset releases neither modify the note nor apply a new snap',as
 });
 test('select double tap requires completed taps on the same target',async({page})=>{
   await page.setViewportSize({width:390,height:844});await open(page);
-  await page.getByRole('button',{name:/^選択\(ドラッグ/}).click();
+  await page.getByRole('button',{name:/^ツール: 選択\(ドラッグ/}).click();
   await page.mouse.move(100,450);await page.mouse.down();
   await grid(page).dispatchEvent('pointercancel',{pointerId:1,pointerType:'mouse'});
   await page.mouse.up();
@@ -64,11 +64,11 @@ test('cross-surface pinch, residual fingers, and new taps do not edit during mul
 });
 test('memo overlay is transparent outside the text tool',async({page})=>{
   await page.setViewportSize({width:390,height:844});await open(page);
-  await page.getByRole('button',{name:'テキスト',exact:true}).click();
+  await page.getByRole('button',{name:'ツール: テキスト',exact:true}).click();
   await page.mouse.click(120,450);
   const memo=page.getByRole('button',{name:/^テキストメモ:/}).last();
   await expect(memo).toBeVisible();
   expect(await memo.evaluate(e=>getComputedStyle(e).pointerEvents)).toBe('auto');
-  await page.getByRole('button',{name:/^ノート\(/}).click();
+  await page.getByRole('button',{name:'ツール: ノート',exact:true}).click();
   expect(await memo.evaluate(e=>getComputedStyle(e).pointerEvents)).toBe('none');
 });
