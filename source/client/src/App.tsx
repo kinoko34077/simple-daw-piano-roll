@@ -4,9 +4,8 @@ import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
 import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, loadView, persistView } from "./view";
 import { encodeMidi } from "./midi";
-import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry } from "./timeline";
-import { makePlan, positionAt, eventsIn, envelopeTimes, type Plan } from "./playback";
-import { createVoice, releaseVoice, playbackGain, scrubGain, type Voice } from "./audio";
+import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry, freqOf } from "./timeline";
+import { useTransport } from "./transport";
 import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, noteAt, lastWhere, type Note } from "./edit";
 import {
   IconCheck,
@@ -106,8 +105,6 @@ const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(3
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const noteName = (midi: number) => `${NOTE_NAMES[midi % 12] ?? "?"}${Math.floor(midi / 12) - 1}`;
 const isBlack = (midi: number) => [1, 3, 6, 8, 10].includes(midi % 12);
-const freqOf = (midi: number, cents: number) =>
-  440 * Math.pow(2, (midi - 69) / 12 + cents / 1200);
 const listValueAtPoint = (pop: HTMLElement | null, key: "cent" | "snap", x: number, y: number): number | null => {
   if (!pop) return null;
   for (const el of Array.from(pop.querySelectorAll<HTMLElement>(`[data-${key}]`))) {
@@ -160,7 +157,6 @@ export function App() {
   const [showLabels, setShowLabels] = useState(initialView.showLabels ?? true);
   const [loopRange, setLoopRange] = useState<{ start: number; end: number } | null>(initialView.loopRange ?? null);
   const [scrubAudition, setScrubAudition] = useState(initialView.scrubAudition ?? true);
-  const [scrubIds, setScrubIds] = useState<string[]>([]);
   const [bpmOpen, setBpmOpen] = useState(false);
   const [bpmDraft, setBpmDraft] = useState<string | null>(null);
   const bpmCancelRef = useRef(false);
@@ -243,11 +239,8 @@ export function App() {
   const tipStartRef = useRef<{ x: number; y: number } | null>(null);
   const tipSuppressRef = useRef<string | null>(null);
 
-  const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(initialView.loop ?? true);
   const [volume, setVolume] = useState(initialView.volume ?? 0.7);
-  const [playStep, setPlayStep] = useState(0);
-  const playStepRef = useRef(0);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -274,7 +267,6 @@ export function App() {
     anchorStep: number; anchorPitch: number;
     lastMx: number; lastMy: number;
   } | null>(null);
-  const rulerRef = useRef<{ scrubbing: boolean } | null>(null);
   // Loop-range edge handles on the ruler: the ONLY way an edge moves is
   // by dragging its handle (or the menu steppers). The ruler drag itself
   // is seek/scrub only — it can never morph into a loop edit.
@@ -309,307 +301,9 @@ export function App() {
   const scrollSaveTimerRef = useRef<number | null>(null);
 
 
-  // ---------- audio ----------
-  const actxRef = useRef<AudioContext | null>(null);
-  const masterRef = useRef<GainNode | null>(null);
-  const activeOscRef = useRef<Set<OscillatorNode>>(new Set());
-  // Hold-to-audition voice: sounds only while the pointer is held down, its
-  // frequency follows the note under the drag, and it stops the moment the
-  // pointer is released (no fixed length, no sustain/release tail).
-  const voiceRef = useRef<Voice | null>(null);
-  const [audioError, setAudioError] = useState(false);
-  const playRef = useRef<{
-    startCtx: number;
-    plan: Plan;
-    scheduled: number;
-    resumeAt: number;
-    timer: number;
-    raf: number;
-  } | null>(null);
-
-  const ensureAudio = () => {
-    try {
-    if (!actxRef.current || actxRef.current.state === "closed") {
-      const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      actxRef.current = new AC();
-      masterRef.current = actxRef.current.createGain();
-      masterRef.current.gain.value = volume * 0.9;
-      masterRef.current.connect(actxRef.current.destination);
-    }
-    const ctx = actxRef.current;
-    if (ctx.state !== "running") void ctx.resume().then(() => setAudioError(false)).catch(() => {
-      if (actxRef.current === ctx) { stopPlay(false); setAudioError(true); }
-    });
-    else setAudioError(false);
-    return ctx;
-    } catch { setAudioError(true); return null; }
-  };
-
-  useEffect(() => {
-    if (masterRef.current && actxRef.current) {
-      masterRef.current.gain.setTargetAtTime(volume * 0.9, actxRef.current.currentTime, 0.02);
-    }
-  }, [volume]);
-
-  const tone = (midi: number, cents: number, when: number, dur: number, vol = 0.5) => {
-    const ctx = actxRef.current;
-    const master = masterRef.current;
-    if (!ctx || !master) return;
-    const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(midi, cents), o => activeOscRef.current.delete(o));
-    const { attack, release } = envelopeTimes(dur);
-    const floor = Math.min(0.0001, vol * 0.01);
-    g.gain.setValueAtTime(floor, when);
-    g.gain.exponentialRampToValueAtTime(vol, when + attack);
-    g.gain.setValueAtTime(vol, when + dur - release);
-    g.gain.exponentialRampToValueAtTime(floor, when + dur);
-    osc.start(when);
-    osc.stop(when + dur);
-    activeOscRef.current.add(osc);
-  };
-
-  // Metronome click: a short square blip, deliberately NOT the saw
-  // voice. The bar's first beat is higher and stronger (accent). It
-  // runs through the master gain, so it follows the volume slider and
-  // stays modest. Playback guide only — never recorded or exported.
-  const metroClick = (accent: boolean, when: number) => {
-    const ctx = actxRef.current;
-    const master = masterRef.current;
-    if (!ctx || !master) return;
-    const { osc, gain: g } = createVoice(ctx, master, "square", accent ? 1960 : 1318, o => activeOscRef.current.delete(o));
-    const peak = accent ? 0.2 : 0.12;
-    g.gain.setValueAtTime(0.0001, when);
-    g.gain.exponentialRampToValueAtTime(peak, when + 0.002);
-    g.gain.exponentialRampToValueAtTime(0.0001, when + 0.045);
-    osc.start(when);
-    osc.stop(when + 0.06);
-    activeOscRef.current.add(osc);
-  };
-
-  const stopPreview = () => {
-    const v = voiceRef.current;
-    if (!v) return;
-    voiceRef.current = null;
-    const ctx = actxRef.current;
-    if (!ctx) return;
-    releaseVoice(ctx, v, 0.003);
-  };
-
-  const startPreview = (midi: number, cents: number) => {
-    const ctx = ensureAudio();
-    if (!ctx) return;
-    stopPreview();
-    const master = masterRef.current;
-    if (!master) return;
-    const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(midi, cents));
-    const t = ctx.currentTime;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.3, t + 0.006);
-    osc.start();
-    voiceRef.current = { osc, gain: g };
-  };
-
-  const updatePreview = (midi: number, cents: number) => {
-    const v = voiceRef.current;
-    const ctx = actxRef.current;
-    if (!v || !ctx) return;
-    v.osc.frequency.setTargetAtTime(freqOf(midi, cents), ctx.currentTime, 0.008);
-  };
-
-  // ---------- scrub audition ----------
-  // While the ruler is scrubbed, the notes under the position sound as a
-  // held audition (saw, cents applied): a note starts once when the
-  // scrub position enters it, keeps sounding while the position stays
-  // inside it, and stops the moment the position leaves it or the finger
-  // lifts — no fixed-length sustain, and no retrigger while wiggling
-  // inside the same note (leaving and re-entering re-arms it). Chords
-  // sound together, and sounding notes are highlighted via scrubIds.
-  const scrubVoicesRef = useRef(new Map<string, Voice>());
-
-  const stopScrubVoice = (id: string) => {
-    const v = scrubVoicesRef.current.get(id);
-    if (!v) return;
-    scrubVoicesRef.current.delete(id);
-    const ctx = actxRef.current;
-    if (!ctx) return;
-    releaseVoice(ctx, v, 0.004);
-  };
-
-  const stopScrubAudition = () => {
-    for (const id of [...scrubVoicesRef.current.keys()]) stopScrubVoice(id);
-    setScrubIds((prev) => (prev.length === 0 ? prev : []));
-  };
-
-  const updateScrubAudition = (pos: number) => {
-    if (!scrubAudition) return;
-    const ctx = ensureAudio();
-    if (!ctx) return;
-    const master = masterRef.current;
-    if (!master) return;
-    const active = projectRef.current.notes.filter(
-      (n) => pos >= n.start && pos < n.start + n.duration,
-    );
-    const activeIds = new Set(active.map((n) => n.id));
-    for (const id of [...scrubVoicesRef.current.keys()]) {
-      if (!activeIds.has(id)) stopScrubVoice(id);
-    }
-    const level = scrubGain(active.length);
-    for (const n of active) {
-      const existing = scrubVoicesRef.current.get(n.id);
-      if (existing) {
-        existing.gain.gain.cancelScheduledValues(ctx.currentTime);
-        existing.gain.gain.setTargetAtTime(level, ctx.currentTime, 0.004);
-        continue;
-      }
-      const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(n.midi, n.cents));
-      const t = ctx.currentTime;
-      g.gain.setValueAtTime(Math.min(0.0001, level * 0.01), t);
-      g.gain.exponentialRampToValueAtTime(level, t + 0.006);
-      osc.start();
-      scrubVoicesRef.current.set(n.id, { osc, gain: g });
-    }
-    setScrubIds(prev => prev.length === activeIds.size && prev.every(id => activeIds.has(id)) ? prev : [...activeIds]);
-  };
-
-  // Turning scrub audition off (or unmounting) silences it immediately.
-  useEffect(() => {
-    if (!scrubAudition) stopScrubAudition();
-  }, [scrubAudition]);
-  useEffect(
-    () => () => {
-      for (const id of [...scrubVoicesRef.current.keys()]) stopScrubVoice(id);
-    },
-    [],
-  );
-
-  // ---------- playback ----------
-  const silenceScheduled = () => {
-    for (const o of activeOscRef.current) {
-      try { o.stop(); } catch { /* already stopped */ }
-    }
-    activeOscRef.current.clear();
-  };
-  const cancelPlayback = () => {
-    const p = playRef.current;
-    playRef.current = null;
-    if (p) {
-      window.clearInterval(p.timer);
-      cancelAnimationFrame(p.raf);
-    }
-    silenceScheduled();
-  };
-  const stopPlay = (reset: boolean) => {
-    cancelPlayback();
-    stopPreview();
-    stopScrubAudition();
-    rulerRef.current = null;
-    setPlaying(false);
-    if (reset) {
-      playStepRef.current = 0;
-      setPlayStep(0);
-    }
-  };
-
-  const startPlay = (fromStep: number, lead = 0.02) => {
-    const ctx = ensureAudio();
-    if (!ctx) return;
-    cancelPlayback();
-    const plan = makePlan(projectRef.current, loop, loopRange, fromStep, metroOn);
-    const level = playbackGain(plan);
-    const state = {
-      startCtx: ctx.currentTime + lead,
-      plan,
-      scheduled: plan.start,
-      resumeAt: plan.start,
-      timer: 0,
-      raf: 0,
-    };
-    playRef.current = state;
-    playStepRef.current = plan.start;
-    setPlayStep(plan.start);
-    const absoluteNow = () => plan.start + Math.max(0, ctx.currentTime - state.startCtx) / plan.secondsPerStep;
-
-    const schedule = () => {
-      if (playRef.current !== state) return;
-      const now = absoluteNow();
-      if (!plan.loop && now >= plan.range.end) { stopPlay(true); return; }
-      // Do not replay missed history after a suspended/backgrounded tab.
-      if (state.scheduled < now - 0.05 / plan.secondsPerStep) {
-        silenceScheduled();
-        state.scheduled = now;
-        state.resumeAt = now;
-      }
-      const horizon = plan.start + (ctx.currentTime + 0.18 - state.startCtx) / plan.secondsPerStep;
-      if (horizon <= state.scheduled) return;
-      for (const event of eventsIn(plan, state.scheduled, horizon, state.resumeAt)) {
-        const when = state.startCtx + (event.at - plan.start) * plan.secondsPerStep;
-        if (event.kind === "click") {
-          if (when >= ctx.currentTime - 0.01) metroClick(event.accent, Math.max(when, ctx.currentTime));
-        } else {
-          const until = state.startCtx + (event.end - plan.start) * plan.secondsPerStep;
-          const start = Math.max(when, ctx.currentTime);
-          if (until > start) tone(event.midi, event.cents, start, until - start, level);
-        }
-      }
-      state.scheduled = horizon;
-    };
-
-    const tick = () => {
-      if (playRef.current !== state) return;
-      const now = absoluteNow();
-      if (!plan.loop && now >= plan.range.end) { stopPlay(true); return; }
-      const pos = positionAt(plan, now);
-      playStepRef.current = pos;
-      setPlayStep(pos);
-      state.raf = requestAnimationFrame(tick);
-    };
-    schedule();
-    state.timer = window.setInterval(schedule, 25);
-    state.raf = requestAnimationFrame(tick);
-    setPlaying(true);
-  };
-
-  // All playback-affecting changes use the same clock and applied plan.
-  // A memo-only edit does not interrupt playback.
-  useEffect(() => {
-    const p = playRef.current;
-    const ctx = actxRef.current;
-    if (!p || !ctx || rulerRef.current?.scrubbing) return;
-    const pos = positionAt(p.plan, p.plan.start + Math.max(0, ctx.currentTime - p.startCtx) / p.plan.secondsPerStep);
-    startPlay(pos);
-  }, [project.notes, project.bpm, loop, loopRange, metroOn]);
-
-  const togglePlay = () => {
-    if (playing) stopPlay(false);
-    else startPlay(playStepRef.current);
-  };
-
-  const seekTo = (s: number) => {
-    const v = clamp(s, 0, TOTAL_STEPS);
-    playStepRef.current = v;
-    setPlayStep(v);
-  };
-  const finishScrub = () => {
-    if (!rulerRef.current?.scrubbing) return;
-    rulerRef.current = null;
-    stopScrubAudition();
-    if (playing) startPlay(playStepRef.current);
-  };
-
-  useEffect(() => {
-    const hide = () => {
-      if (document.visibilityState !== "hidden") return;
-      if (rulerRef.current?.scrubbing) stopPlay(false);
-      else { stopPreview(); stopScrubAudition(); }
-    };
-    document.addEventListener("visibilitychange", hide);
-    return () => {
-      document.removeEventListener("visibilitychange", hide);
-      stopPlay(true);
-      const ctx = actxRef.current;
-      actxRef.current = null; masterRef.current = null;
-      if (ctx && ctx.state !== "closed") void ctx.close().catch(() => {});
-    };
-  }, []);
+  const { playing, playStep, scrubIds, audioError, currentPosition, togglePlay, stopPlay,
+    startPreview, updatePreview, stopPreview, beginScrub, moveScrub, finishScrub } =
+    useTransport({ project, projectRef, loop, loopRange, metroOn, volume, scrubAudition });
   useEffect(() => () => stopAutoScroll(), []);
 
   // ---------- view preferences ----------
@@ -837,7 +531,7 @@ export function App() {
   };
   const pasteNotes = () => {
     const clip = clipboardRef.current;
-    if (clip) placeCopies(clip, playStepRef.current, snapStep);
+    if (clip) placeCopies(clip, currentPosition(), snapStep);
   };
   const duplicateSelected = () => {
     const items = project.notes.filter(n => selectedSet.has(n.id));
@@ -976,7 +670,7 @@ export function App() {
   // from a hidden gesture: one bar starting at the playhead's bar. The
   // edges are then adjusted with the ruler handles or menu steppers.
   const createLoopAtPlayhead = () => {
-    const start = clamp(Math.floor(playStepRef.current / STEPS_PER_BAR) * STEPS_PER_BAR, 0, TOTAL_STEPS - STEPS_PER_BAR);
+    const start = clamp(Math.floor(currentPosition() / STEPS_PER_BAR) * STEPS_PER_BAR, 0, TOTAL_STEPS - STEPS_PER_BAR);
     setLoopRange({ start, end: start + STEPS_PER_BAR });
     setLoop(true);
   };
@@ -2117,7 +1811,7 @@ export function App() {
               <button type="button" aria-label="先頭へ移動" onClick={() => scrollToStep(0)} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">先頭へ</button>
               <button type="button" aria-label="末尾へ移動" onClick={() => { const sc = scrollRef.current; if (sc) sc.scrollLeft = sc.scrollWidth; }} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">末尾へ</button>
               <button type="button" aria-label="最初のノートへ移動" onClick={() => { const f = project.notes.length ? [...project.notes].sort((a, b) => a.start - b.start)[0] : undefined; if (f) scrollToStep(f.start, f.midi); }} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">最初の音</button>
-              <button type="button" aria-label="中央Cへ移動" onClick={() => scrollToStep(playStepRef.current, 60)} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">中央C</button>
+              <button type="button" aria-label="中央Cへ移動" onClick={() => scrollToStep(currentPosition(), 60)} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">中央C</button>
             </div>
 
             <div className="mt-3 flex flex-col gap-1.5">
@@ -2307,17 +2001,11 @@ export function App() {
                 // Seek/scrub ONLY. There is deliberately no long-press
                 // timer here: no matter how long or how far this drag
                 // lasts, it can never turn into a loop-range edit.
-                rulerRef.current = { scrubbing: true };
-                if (playing) cancelPlayback();
-                seekTo(step);
-                updateScrubAudition(step);
+                beginScrub(step);
               }}
               onPointerMove={(e) => {
-                if (!rulerRef.current?.scrubbing) return;
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                const step = clamp((e.clientX - rect.left) / cellW, 0, TOTAL_STEPS);
-                seekTo(step);
-                updateScrubAudition(step);
+                moveScrub(clamp((e.clientX - rect.left) / cellW, 0, TOTAL_STEPS));
               }}
               onPointerUp={finishScrub}
               onPointerCancel={finishScrub}

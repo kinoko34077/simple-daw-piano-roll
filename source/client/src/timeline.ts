@@ -19,3 +19,7 @@ export function validGeometry(n: Geometry): boolean {
     Number.isFinite(n.start) && Number.isFinite(n.duration) && n.start >= 0 && n.duration > 0 &&
     n.start + n.duration <= TOTAL_STEPS + GEOMETRY_EPS;
 }
+
+// MIDI note number plus an independent cent offset, A4 = 440 Hz.
+export const freqOf = (midi: number, cents: number): number =>
+  440 * Math.pow(2, (midi - 69) / 12 + cents / 1200);

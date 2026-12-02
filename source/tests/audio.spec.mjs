@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { playbackGain, scrubGain } from '../client/src/audio.ts';
 import { makePlan } from '../client/src/playback.ts';
+import { freqOf } from '../client/src/timeline.ts';
 
 const note=(i,start=0,duration=4)=>({id:'n'+i,midi:69,cents:0,start,duration});
 const project=notes=>({notes,bpm:120,texts:[],strokes:[]});
@@ -44,4 +45,11 @@ test('static build serves the upstream icon notices',async({request})=>{
   const body=await r.text();
   expect(body).toContain('ISC License');
   expect(body).toContain('Feather');
+});
+
+test('pitch display and all saw voices share the same cent conversion',()=>{
+  expect(freqOf(69,0)).toBe(440);
+  expect(freqOf(69,100)).toBeCloseTo(freqOf(70,0),10);
+  expect(freqOf(69,-100)).toBeCloseTo(freqOf(68,0),10);
+  expect(freqOf(57,50)*2).toBeCloseTo(freqOf(69,50),10);
 });
