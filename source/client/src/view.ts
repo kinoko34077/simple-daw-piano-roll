@@ -7,7 +7,7 @@ export const CELL_MIN = 1, CELL_MAX = 48, ROW_MIN = 1, ROW_MAX = 40;
 export const KEY_W = 44, RULER_H = 22;
 export type ViewState = {
   cellW?: number; rowH?: number; sl?: number; st?: number; metro?: boolean; paletteMin?: boolean; snapIdx?: number;
-  followPlay?: boolean; showLabels?: boolean; scrubAudition?: boolean; showMemos?: boolean; loop?: boolean; loopRange?: Range | null; volume?: number;
+  followPlay?: boolean; showLabels?: boolean; scrubAudition?: boolean; showMemos?: boolean; loop?: boolean; loopRange?: Range | null; volume?: number; inputCents?: number;
 };
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -22,6 +22,7 @@ export function parseView(input: unknown): ViewState {
   for (const key of ["metro", "paletteMin", "followPlay", "showLabels", "scrubAudition", "showMemos", "loop"] as const) {
     const v = o[key]; if (typeof v === "boolean") result[key] = v;
   }
+  if (finite(o.inputCents) && Number.isInteger(o.inputCents) && o.inputCents >= -100 && o.inputCents <= 100) result.inputCents = o.inputCents;
   if (finite(o.snapIdx) && Number.isInteger(o.snapIdx) && o.snapIdx >= 0 && o.snapIdx < SNAP_ITEMS.length) result.snapIdx = o.snapIdx;
   if (o.loopRange === null) result.loopRange = null;
   else {
