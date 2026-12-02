@@ -1598,7 +1598,7 @@ export function App() {
 
   // A release outside the captured surface, lost capture or window blur
   // must abandon an unfinished edit and stop any held audition.
-  const abandonRollRef = useRef((id?: number) => {});
+  const abandonRollRef = useRef<(id?: number) => void>(() => {});
   abandonRollRef.current = (id?: number) => {
     if (id !== undefined && !pointersRef.current.has(id)) return;
     if (id === undefined) {
