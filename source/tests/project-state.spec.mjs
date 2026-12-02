@@ -71,15 +71,20 @@ test('simultaneous edits from same base serialize; losing tab retains its commit
     await b.mouse.click(220,430);await expect(notes(b)).toHaveCount(25);
     expect(await getRaw(a)).toBe(null);
     expect(await gate.evaluate(k=>Object.keys(localStorage).filter(x=>x.startsWith(k+':pending:')).length,key)).toBe(2);
+    const aId=await notes(a).last().getAttribute('data-note-id'),bId=await notes(b).last().getAttribute('data-note-id');
+    expect(aId).not.toBe(bId);
     await releaseLock(gate);
     await expect.poll(async()=>JSON.parse(await getRaw(a) || 'null')?.project.notes.length).toBe(25);
-    await expect(b.getByRole('alert')).toBeVisible();
-    const raw=await getRaw(a);
-    const download=b.waitForEvent('download');await b.getByRole('button',{name:'編集データをバックアップ'}).click();
+    const raw=await getRaw(a),winnerId=JSON.parse(raw).project.notes.at(-1).id;
+    expect([aId,bId]).toContain(winnerId);
+    const winner=winnerId===aId?a:b,loser=winnerId===aId?b:a;
+    await expect(loser.getByRole('alert')).toBeVisible();
+    const download=loser.waitForEvent('download');await loser.getByRole('button',{name:'編集データをバックアップ'}).click();
     const draft=JSON.parse(await readFile(await(await download).path(),'utf8'));
     expect(draft.project.notes).toHaveLength(25);
-    expect(draft.project.notes.at(-1)).not.toEqual(JSON.parse(raw).project.notes.at(-1));
-    expect(await getRaw(a)).toBe(raw);
+    expect(draft.project.notes.at(-1).id).toBe(winnerId===aId?bId:aId);
+    expect(await getRaw(winner)).toBe(raw);
+    await expect(winner.getByRole('alert')).not.toBeVisible();
     await expect.poll(()=>gate.evaluate(k=>Object.keys(localStorage).filter(x=>x.startsWith(k+':pending:')).length,key)).toBe(1);
   }finally{await context.close();}
 });
@@ -186,16 +191,20 @@ test('divergent retained draft remains downloadable but cannot overwrite newer d
     await open(a);await open(b);await open(gate);await holdLock(gate);
     await a.mouse.click(100,450);await expect(notes(a)).toHaveCount(25);
     await b.mouse.click(220,430);await expect(notes(b)).toHaveCount(25);
+    const aId=await notes(a).last().getAttribute('data-note-id'),bId=await notes(b).last().getAttribute('data-note-id');
+    expect(aId).not.toBe(bId);
     await releaseLock(gate);
     await expect.poll(async()=>JSON.parse(await getRaw(a)||'null')?.project.notes.length).toBe(25);
-    await expect(b.getByRole('alert')).toBeVisible();
-    const newer=await getRaw(a);
-    b.once('dialog',d=>d.accept());await b.reload();
-    await expect(notes(b)).toHaveCount(25);
-    await b.getByRole('button',{name:/^メニュー\(音量/}).click();
-    await expect(b.getByRole('button',{name:'退避データ 1 をバックアップ'})).toBeVisible();
-    await expect(b.getByRole('button',{name:'退避データ 1 を復元'})).toHaveCount(0);
-    expect(await getRaw(b)).toBe(newer);
+    const newer=await getRaw(a),winnerId=JSON.parse(newer).project.notes.at(-1).id;
+    expect([aId,bId]).toContain(winnerId);
+    const loser=winnerId===aId?b:a;
+    await expect(loser.getByRole('alert')).toBeVisible();
+    loser.once('dialog',d=>d.accept());await loser.reload();
+    await expect(notes(loser)).toHaveCount(25);
+    await loser.getByRole('button',{name:/^メニュー\(音量/}).click();
+    await expect(loser.getByRole('button',{name:'退避データ 1 をバックアップ'})).toBeVisible();
+    await expect(loser.getByRole('button',{name:'退避データ 1 を復元'})).toHaveCount(0);
+    expect(await getRaw(loser)).toBe(newer);
   }finally{await context.close();}
 });
 
