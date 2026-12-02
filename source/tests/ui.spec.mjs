@@ -69,7 +69,8 @@ test('one delete control is available with cents bar open or dismissed; old note
   const sheet=page.getByRole('dialog',{name:/^セント調整 /}),del=page.getByRole('button',{name:'選択ノートを削除',exact:true});
   await expect(sheet).toBeVisible();await expect(del).toHaveCount(1);
   await expect(sheet.getByRole('button',{name:'選択ノートを削除',exact:true})).toBeVisible();
-  const b=await note.boundingBox();await page.mouse.dblclick(b.x+8,b.y+b.height/2);
+  const id=await note.getAttribute('data-note-id');
+  const b=await note.boundingBox();await page.mouse.click(b.x+8,b.y+b.height/2);
   await expect(page.getByRole('menu',{name:/^ノートメニュー/})).toHaveCount(0);
   await expect(note).toHaveAttribute('aria-pressed','true');
   await sheet.getByRole('button',{name:'セント調整を閉じる'}).click();
@@ -77,6 +78,14 @@ test('one delete control is available with cents bar open or dismissed; old note
   await del.click();await expect(page.locator('[data-note-id]')).toHaveCount(24);
   await page.getByRole('button',{name:'元に戻す',exact:true}).click();
   await expect(page.locator('[data-note-id]')).toHaveCount(25);
+  const restored=page.locator('[data-note-id="'+id+'"]');
+  const rb=await restored.boundingBox();
+  await page.mouse.dblclick(rb.x+8,rb.y+rb.height/2);
+  await expect(restored).toHaveCount(0);
+  await expect(page.locator('[data-note-id]')).toHaveCount(24);
+  await expect(page.getByRole('menu',{name:/^ノートメニュー/})).toHaveCount(0);
+  await page.getByRole('button',{name:'元に戻す',exact:true}).click();
+  await expect(restored).toHaveCount(1);
 });
 
 test('eraser clears selection of deleted notes and does not destroy hidden annotations',async({page})=>{
