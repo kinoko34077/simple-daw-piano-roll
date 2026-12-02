@@ -17,16 +17,17 @@ const RECOVERY_PREFIX = PROJECT_STORAGE_KEY + ":pending:";
 const RECOVERY_POINTER = PROJECT_STORAGE_KEY + ":pending-current";
 export type PendingSave = { key: string; encoded: string; base: string | null; raw: string };
 export const canLockProject = () => typeof navigator.locks?.request === "function";
-export function withProjectWriteLock(write: () => void): Promise<void> | void {
-  if (canLockProject()) return navigator.locks.request(PROJECT_WRITE_LOCK, write);
-  write();
+export function withProjectWriteLock(write: (commit: typeof writeProject) => void): Promise<void> | void {
+  const run = () => write(writeProject);
+  if (canLockProject()) return navigator.locks.request(PROJECT_WRITE_LOCK, run);
+  run();
 }
 export function encodeProject(project: Project, legacy: ReadonlyMap<string,string>): string {
   return JSON.stringify({ project: validateForSave(project, legacy), updatedAt: new Date().toISOString() });
 }
 // Caller owns the write lock when supported. Compare and write are synchronous
 // inside it; no await or event-loop yield between the two.
-export function writeProject(raw: string, expectedRaw: string | null): string {
+function writeProject(raw: string, expectedRaw: string | null): string {
   if (localStorage.getItem(PROJECT_STORAGE_KEY) !== expectedRaw)
     throw new Error("別のタブで保存データが変更されました。再読み込み前に現在の編集をバックアップできます。");
   localStorage.setItem(PROJECT_STORAGE_KEY, raw);
@@ -86,6 +87,9 @@ export function listPending(): PendingSave[] {
     }
     return pending;
   } catch { return []; }
+}
+export function pendingStillExists(p: PendingSave): boolean {
+  try { return localStorage.getItem(p.key) === p.encoded; } catch { return false; }
 }
 export function isRecoveryKey(key: string | null): boolean {
   return key === null || key.startsWith(RECOVERY_PREFIX);

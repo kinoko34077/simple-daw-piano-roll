@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { legacyGeometry, storedProjectResponse, validateForSave, type Project } from "./project";
-import { PROJECT_STORAGE_KEY, readProject, writeProject, downloadProjectBackup,
+import { PROJECT_STORAGE_KEY, readProject, downloadProjectBackup,
   canLockProject, withProjectWriteLock, encodeProject, newRecoveryKey, stagePending,
-  clearPending, readOwnPending, listPending, isRecoveryKey, type PendingSave } from "./api";
+  clearPending, readOwnPending, listPending, isRecoveryKey, pendingStillExists, type PendingSave } from "./api";
 
 type Kind = "gesture" | "text" | "bpm" | "bpm-slider";
 type Edit = { kind: Kind; before: Project };
@@ -27,7 +27,7 @@ const read = () => {
     return { project, saved: project, pending: null, updatedAt: null, raw: null, legacy: new Map<string,string>(), error: true };
   }
 };
-const readProjectRaw=()=>{try{return localStorage.getItem(PROJECT_STORAGE_KEY);}catch{return null;}};
+const readProjectRaw=()=>{try{return localStorage.getItem(PROJECT_STORAGE_KEY);}catch{return undefined;}};
 const same = (a: Project,b: Project) => a === b ||
   (a.bpm === b.bpm && a.notes === b.notes && a.strokes === b.strokes && a.texts === b.texts);
 export function useProjectState() {
@@ -65,6 +65,9 @@ export function useProjectState() {
     if (p === savedRef.current) {
       // Undo back to the actually persisted state cancels a queued draft.
       clearPending(staged.current); staged.current = null; prepared.current = null;
+      // An explicitly selected recovery is not deleted on cancellation.
+      recovered.current = null;
+      refreshRecoveries();
       if (!saving.current && readProjectRaw() === rawRef.current) {
         setSaveState("端末内に保存済み"); setSaveError(null);
       }
@@ -87,7 +90,7 @@ export function useProjectState() {
     if (saving.current) return;
     saving.current = true;
     setSaveState("保存中");
-    const commit = () => {
+    const commit = (writeProject: (raw: string, expectedRaw: string | null) => string) => {
       try {
         // Coalesce edits made while waiting for the same lock. Use the
         // current committed state, never a stale closure or pointer draft.
@@ -176,7 +179,7 @@ export function useProjectState() {
     committedRef.current === savedRef.current && d.base === rawRef.current &&
     d.base === readProjectRaw();
   const restorePending = (d: PendingSave) => {
-    if (!canRestore(d)) return;
+    if (!canRestore(d) || !pendingStillExists(d)) { refreshRecoveries(); return; }
     try {
       const p = storedProjectResponse.parse(JSON.parse(d.raw)).project;
       const restored = validateForSave(p, legacyRef.current);

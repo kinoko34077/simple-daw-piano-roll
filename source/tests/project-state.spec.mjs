@@ -150,3 +150,51 @@ test('browser without Web Locks retains the original synchronous storage path wi
   await page.getByRole('button',{name:/^メニュー\(音量/}).click();
   await expect(page.getByText('このブラウザは同時保存の排他制御に非対応です。')).toBeVisible();
 });
+
+test('undo of all queued edits cancels the write and the pending snapshot',async({browser})=>{
+  const context=await browser.newContext({viewport:{width:390,height:844}});
+  const a=await context.newPage(),gate=await context.newPage();
+  try{
+    await open(a);await open(gate);await holdLock(gate);
+    await a.mouse.click(100,450);await expect(notes(a)).toHaveCount(25);
+    await a.getByRole('button',{name:'元に戻す',exact:true}).click();await expect(notes(a)).toHaveCount(24);
+    expect(await getRaw(a)).toBe(null);
+    await expect.poll(()=>a.evaluate(k=>Object.keys(localStorage).filter(x=>x.startsWith(k+':pending:')).length,key)).toBe(0);
+    await releaseLock(gate);
+    await a.getByRole('button',{name:/^メニュー\(音量/}).click();
+    await expect(a.getByText(/端末内に保存済み/)).toBeVisible();
+    expect(await getRaw(a)).toBe(null);
+  }finally{await context.close();}
+});
+test('unavailable staging space does not prevent an otherwise viable canonical save',async({page})=>{
+  await page.addInitScript(()=>{
+    const original=Storage.prototype.setItem;
+    Storage.prototype.setItem=function(k,v){
+      if(k.startsWith('simple-daw-piano-roll:project:v1:pending:')) throw new DOMException('no staging space','QuotaExceededError');
+      return original.call(this,k,v);
+    };
+  });
+  await page.setViewportSize({width:390,height:844});await open(page);
+  await page.mouse.click(100,450);await expect(notes(page)).toHaveCount(25);
+  await expect.poll(async()=>JSON.parse(await getRaw(page)||'null')?.project.notes.length).toBe(25);
+  await expect(page.getByRole('alert')).not.toBeVisible();
+});
+test('divergent retained draft remains downloadable but cannot overwrite newer data',async({browser})=>{
+  const context=await browser.newContext({viewport:{width:390,height:844}});
+  const a=await context.newPage(),b=await context.newPage(),gate=await context.newPage();
+  try{
+    await open(a);await open(b);await open(gate);await holdLock(gate);
+    await a.mouse.click(100,450);await expect(notes(a)).toHaveCount(25);
+    await b.mouse.click(220,430);await expect(notes(b)).toHaveCount(25);
+    await releaseLock(gate);
+    await expect.poll(async()=>JSON.parse(await getRaw(a)||'null')?.project.notes.length).toBe(25);
+    await expect(b.getByRole('alert')).toBeVisible();
+    const newer=await getRaw(a);
+    b.once('dialog',d=>d.accept());await b.reload();
+    await expect(notes(b)).toHaveCount(25);
+    await b.getByRole('button',{name:/^メニュー\(音量/}).click();
+    await expect(b.getByRole('button',{name:'退避データ 1 をバックアップ'})).toBeVisible();
+    await expect(b.getByRole('button',{name:'退避データ 1 を復元'})).toHaveCount(0);
+    expect(await getRaw(b)).toBe(newer);
+  }finally{await context.close();}
+});
