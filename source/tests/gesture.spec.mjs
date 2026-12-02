@@ -72,3 +72,29 @@ test('memo overlay is transparent outside the text tool',async({page})=>{
   await page.getByRole('button',{name:'ツール: ノート',exact:true}).click();
   expect(await memo.evaluate(e=>getComputedStyle(e).pointerEvents)).toBe('none');
 });
+
+test('edge drag scrolls with latest geometry and ends without later writes',async({page})=>{
+  await page.setViewportSize({width:390,height:844});await open(page);
+  await page.mouse.click(100,450);await expect(notes(page)).toHaveCount(25);
+  const scroll=page.locator('.roll-scroll').last(), last=notes(page).last();
+  const b=await last.boundingBox(), x=await scroll.evaluate(e=>e.scrollLeft);
+  await page.mouse.move(b.x+4,b.y+b.height/2);await page.mouse.down();
+  await page.mouse.move(375,450,{steps:8});
+  await expect.poll(()=>scroll.evaluate(e=>e.scrollLeft)).toBeGreaterThan(x);
+  await page.mouse.up();
+  const after=await scroll.evaluate(e=>e.scrollLeft), saved=await raw(page);
+  await page.waitForTimeout(250);
+  expect(await scroll.evaluate(e=>e.scrollLeft)).toBe(after);
+  expect(await raw(page)).toBe(saved);
+});
+test('memo strokes stay in the roll even when captured pointer leaves its edges',async({page})=>{
+  await page.setViewportSize({width:390,height:844});await open(page);
+  await page.getByRole('button',{name:'ツール: ペン',exact:true}).click();
+  const before=await raw(page);
+  await page.mouse.move(120,450);await page.mouse.down();
+  await page.mouse.move(1,0,{steps:5});await page.mouse.move(389,843,{steps:5});await page.mouse.up();
+  const after=await raw(page);expect(after).not.toBe(before);
+  const stroke=JSON.parse(after).project.strokes.at(-1);
+  expect(stroke.points.length).toBeGreaterThan(1);
+  for(const pt of stroke.points){expect(pt.x).toBeGreaterThanOrEqual(0);expect(pt.x).toBeLessThanOrEqual(32);expect(pt.y).toBeGreaterThanOrEqual(0);expect(pt.y).toBeLessThanOrEqual(120);}
+});
