@@ -110,7 +110,7 @@ const freqOf = (midi: number, cents: number) =>
   440 * Math.pow(2, (midi - 69) / 12 + cents / 1200);
 const listValueAtPoint = (pop: HTMLElement | null, key: "cent" | "snap", x: number, y: number): number | null => {
   if (!pop) return null;
-  for (const el of pop.querySelectorAll<HTMLElement>(`[data-${key}]`)) {
+  for (const el of Array.from(pop.querySelectorAll<HTMLElement>(`[data-${key}]`))) {
     const r = el.getBoundingClientRect();
     if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
       const v = Number(el.dataset[key]);

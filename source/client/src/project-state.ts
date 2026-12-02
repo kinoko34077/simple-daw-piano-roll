@@ -34,8 +34,11 @@ const same = (a: Project,b: Project) => a === b ||
 // input is not an edit. Stored strokes are immutable; their points
 // are shared until a stroke is replaced.
 const sameItems = <T extends object>(a: T[], b: T[]) => a === b ||
-  (a.length === b.length && a.every((item,i) => item === b[i] ||
-    (Object.keys(item) as (keyof T)[]).every(k => item[k] === b[i][k])));
+  (a.length === b.length && a.every((item,i) => {
+    const other = b[i];
+    return item === other || (other !== undefined &&
+      (Object.keys(item) as (keyof T)[]).every(k => item[k] === other[k]));
+  }));
 const sameContent = (a: Project, b: Project) => same(a,b) ||
   (a.bpm === b.bpm && sameItems(a.notes,b.notes) && sameItems(a.texts,b.texts) && sameItems(a.strokes,b.strokes));
 export function useProjectState() {

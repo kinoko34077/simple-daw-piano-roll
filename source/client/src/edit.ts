@@ -11,9 +11,9 @@ const EPS = GEOMETRY_EPS;
 
 export function mapChanged<T>(items: T[], map: (value: T) => T): T[] {
   let next: T[] | undefined;
-  for (let i = 0; i < items.length; i++) {
-    const value = map(items[i]);
-    if (value !== items[i]) (next ??= items.slice())[i] = value;
+  for (const [i, item] of items.entries()) {
+    const value = map(item);
+    if (value !== item) (next ??= items.slice())[i] = value;
   }
   return next ?? items;
 }
