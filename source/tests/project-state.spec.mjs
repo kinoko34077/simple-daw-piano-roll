@@ -37,13 +37,16 @@ test('stale tab close never overwrites newer edit; stale save refuses and allows
     const c=await context.newPage();await open(c);
     await a.mouse.click(220,430);await expect(notes(a)).toHaveCount(26);
     const newer=await getRaw(a);
-    await c.mouse.click(160,470);await expect(notes(c)).toHaveCount(26);
+    await c.bringToFront();
+    await c.getByRole('application',{name:'ピアノロール グリッド'}).focus();
+    await c.keyboard.press('Control+a');await c.keyboard.press('Delete');
+    await expect(notes(c)).toHaveCount(0);
     await expect(c.getByRole('alert')).toBeVisible();
     expect(await getRaw(c)).toBe(newer);
     const download=c.waitForEvent('download');
     await c.getByRole('button',{name:'編集データをバックアップ'}).click();
     const backup=JSON.parse(await readFile(await(await download).path(),'utf8'));
-    expect(backup.project.notes).toHaveLength(26);
+    expect(backup.project.notes).toHaveLength(0);
     expect(JSON.stringify(backup.project)).not.toBe(JSON.stringify(JSON.parse(newer).project));
   }finally{await context.close();}
 });
