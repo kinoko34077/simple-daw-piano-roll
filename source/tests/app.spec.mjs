@@ -111,7 +111,7 @@ test('imported original project round-trips without changing any note or memo va
   await page.getByRole('button',{name:'BPM調整を閉じる'}).click();
   await page.getByRole('button',{name:'元に戻す',exact:true}).click();
   const stored=()=>page.evaluate(k=>JSON.parse(localStorage.getItem(k)).project,key);
-  expect(await stored()).toEqual(original);
+  await expect.poll(stored).toEqual(original);
   await page.reload();await expect(grid(page)).toBeVisible();
   expect(await stored()).toEqual(original);
   await expect(notes(page)).toHaveCount(original.notes.length);

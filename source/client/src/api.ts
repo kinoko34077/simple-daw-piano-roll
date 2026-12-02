@@ -63,6 +63,10 @@ export function clearPending(p: PendingSave | null) {
 }
 export function readOwnPending(): PendingSave | null {
   try {
+    // A new tab can inherit sessionStorage from an opener. Do not replay
+    // the opener's draft just because that new tab was created.
+    const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+    if (nav && nav.type !== "reload" && nav.type !== "back_forward") return null;
     const key = sessionStorage.getItem(RECOVERY_POINTER);
     if (!key) return null;
     const raw = localStorage.getItem(key);

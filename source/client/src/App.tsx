@@ -134,7 +134,7 @@ type Drag =
   | { kind: "handpan"; x: number; y: number; sl: number; st: number };
 
 export function App() {
-  const { project, projectRef, setProject, beginEdit, finishEdit, undoProject, redoProject, histState, loadError, reload, saveState, saveError, atomicSave, recoveries, retrySave, backup } = useProjectState();
+  const { project, projectRef, setProject, beginEdit, finishEdit, undoProject, redoProject, histState, loadError, reload, saveState, saveError, atomicSave, recoveries, canRestore, restorePending, retrySave, backup } = useProjectState();
   const overflowCount = useMemo(() => project.notes.filter(n => !validGeometry(n)).length, [project.notes]);
   const [initialView] = useState(loadView);
   const [viewSaveFailed, setViewSaveFailed] = useState(false);
@@ -2269,7 +2269,10 @@ export function App() {
             {!atomicSave && <p className="text-xs text-[var(--dim)]">このブラウザは同時保存の排他制御に非対応です。</p>}
             {recoveries.length > 0 && <div className="mt-2 rounded bg-[var(--surface)] p-2 text-xs text-[#ffb454]">
               <p>未確定の保存データ：{recoveries.length}件（別タブ・中断時の退避）</p>
-              {recoveries.map((d,i) => <button key={d.key} type="button" onClick={() => downloadProjectBackup(d.raw)} className="mt-1 block underline">退避データ {i+1} をバックアップ</button>)}
+              {recoveries.map((d,i) => <div key={d.key} className="mt-1 flex flex-wrap gap-2">
+                <button type="button" onClick={() => downloadProjectBackup(d.raw)} className="underline">退避データ {i+1} をバックアップ</button>
+                {canRestore(d) && <button type="button" onClick={() => restorePending(d)} className="underline">退避データ {i+1} を復元</button>}
+              </div>)}
             </div>}
             {saveError && <div role="alert" className="text-xs mt-1 text-red-300">{saveError} <button type="button" onClick={backup} className="underline">編集データをバックアップ</button></div>}
 

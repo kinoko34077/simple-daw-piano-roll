@@ -64,7 +64,7 @@ test('legacy end-overflow remains intact, editing continues, explicit edge repai
   await page.getByRole('button',{name:/^BPM 70.5/}).click();
   await page.getByRole('button',{name:'BPMを上げる'}).click();
   await page.getByRole('button',{name:'BPM調整を閉じる'}).click();
-  expect(await stored()).toEqual({...original,bpm:71.5});
+  await expect.poll(stored).toEqual({...original,bpm:71.5});
   await page.locator('.roll-scroll').last().evaluate(e=>e.scrollLeft=e.scrollWidth);
   const n=page.locator('[data-note-id="old"]'),b=await n.boundingBox();
   const gridTop=(await grid.boundingBox()).y;
@@ -73,7 +73,7 @@ test('legacy end-overflow remains intact, editing continues, explicit edge repai
   await expect(menu).not.toHaveAttribute('aria-label',/旧版の終端超過/);
   expect((await grid.boundingBox()).y).toBeCloseTo(gridTop,0);
   await page.getByRole('button',{name:'元に戻す',exact:true}).click();
-  expect((await stored()).notes).toEqual(original.notes);
+  await expect.poll(async()=> (await stored()).notes).toEqual(original.notes);
   await warning();
   await page.reload();await warning();
   expect((await stored()).notes).toEqual(original.notes);

@@ -27,6 +27,7 @@ const read = () => {
     return { project, saved: project, pending: null, updatedAt: null, raw: null, legacy: new Map<string,string>(), error: true };
   }
 };
+const readProjectRaw=()=>{try{return localStorage.getItem(PROJECT_STORAGE_KEY);}catch{return null;}};
 const same = (a: Project,b: Project) => a === b ||
   (a.bpm === b.bpm && a.notes === b.notes && a.strokes === b.strokes && a.texts === b.texts);
 export function useProjectState() {
@@ -42,13 +43,12 @@ export function useProjectState() {
   const rawRef = useRef(initial.raw);
   const legacyRef = useRef(initial.legacy);
   const loaded = useRef(!initial.error);
-  const [recoveryKey] = useState(newRecoveryKey);
   const staged = useRef<PendingSave | null>(null);
   const recovered = useRef<PendingSave | null>(initial.pending);
   const saving = useRef(false);
   const prepared = useRef<{ project: Project; raw: string } | null>(null);
   const [recoveries, setRecoveries] = useState(listPending);
-  const refreshRecoveries = () => setRecoveries(listPending().filter(d => d.key !== recoveryKey && d.key !== recovered.current?.key));
+  const refreshRecoveries = () => setRecoveries(listPending().filter(d => d.key !== staged.current?.key && d.key !== recovered.current?.key));
   const atomicSave = canLockProject();
   const active = useRef<Edit | null>(null);
   const history = useRef<{past:Project[];future:Project[]}>({past:[],future:[]});
@@ -65,7 +65,9 @@ export function useProjectState() {
     if (p === savedRef.current) {
       // Undo back to the actually persisted state cancels a queued draft.
       clearPending(staged.current); staged.current = null; prepared.current = null;
-      if (!saving.current) setSaveState("端末内に保存済み");
+      if (!saving.current && readProjectRaw() === rawRef.current) {
+        setSaveState("端末内に保存済み"); setSaveError(null);
+      }
       return;
     }
     try {
@@ -74,7 +76,11 @@ export function useProjectState() {
       if (atomicSave) {
         // A lock request is asynchronous, so stage the committed edit before
         // yielding. A quota failure here must not block a viable normal save.
-        try { staged.current = stagePending(recoveryKey, rawRef.current, raw); }
+        try {
+          const previous = staged.current;
+          staged.current = stagePending(newRecoveryKey(), rawRef.current, raw);
+          clearPending(previous);
+        }
         catch { setSaveError("保存待ちデータの退避に失敗しました。完了まで画面を閉じないでください。"); }
       }
     } catch (e) { prepared.current = null; fail(e); return; }
@@ -86,7 +92,12 @@ export function useProjectState() {
         // Coalesce edits made while waiting for the same lock. Use the
         // current committed state, never a stale closure or pointer draft.
         const latest = committedRef.current;
-        if (latest === savedRef.current) return;
+        if (latest === savedRef.current) {
+          if (readProjectRaw() === rawRef.current) {
+            setSaveState("端末内に保存済み"); setSaveError(null);
+          }
+          return;
+        }
         const ready = prepared.current;
         if (!ready || ready.project !== latest) throw new Error("保存待ちデータを再確認してください。");
         rawRef.current = writeProject(ready.raw, rawRef.current);
@@ -161,6 +172,20 @@ export function useProjectState() {
     if (next.pending) save(next.project);
     refreshRecoveries();
   };
+  const canRestore = (d: PendingSave) => loaded.current && !active.current && !saving.current &&
+    committedRef.current === savedRef.current && d.base === rawRef.current &&
+    d.base === readProjectRaw();
+  const restorePending = (d: PendingSave) => {
+    if (!canRestore(d)) return;
+    try {
+      const p = storedProjectResponse.parse(JSON.parse(d.raw)).project;
+      const restored = validateForSave(p, legacyRef.current);
+      // Recovery is an explicit, undoable edit; the original draft survives
+      // until the canonical save actually succeeds.
+      recovered.current = d;
+      setProject(restored);
+    } catch (e) { setSaveError(e instanceof Error ? e.message : "退避データを復元できません。"); }
+  };
   useEffect(() => {
     if (initial.pending) save(committedRef.current);
     const onHide = () => {
@@ -175,7 +200,6 @@ export function useProjectState() {
         setSaveState("別タブで更新あり");
       }
     };
-    const readProjectRaw=()=>{try{return localStorage.getItem(PROJECT_STORAGE_KEY);}catch{return null;}};
     const beforeUnload = (e: BeforeUnloadEvent) => {
       if (committedRef.current !== savedRef.current) { e.preventDefault(); e.returnValue=""; }
     };
@@ -185,6 +209,6 @@ export function useProjectState() {
     return ()=>{window.removeEventListener("pagehide",onHide);window.removeEventListener("storage",onStorage);window.removeEventListener("beforeunload",beforeUnload);};
   }, []);
   return { project, projectRef, setProject, beginEdit, finishEdit, undoProject, redoProject, histState, loadError, reload,
-    saveState, saveError, atomicSave, recoveries, retrySave:()=>save(committedRef.current),
+    saveState, saveError, atomicSave, recoveries, canRestore, restorePending, retrySave:()=>save(committedRef.current),
     backup:()=>downloadProjectBackup(JSON.stringify({project:projectRef.current,updatedAt:new Date().toISOString()})) };
 }

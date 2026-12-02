@@ -14,6 +14,7 @@ test('discrete edits have immediate independent undo and redo; interrupted drag 
   await expect(undo).toBeEnabled();
   await undo.click();await expect(notes(page)).toHaveCount(25);
   await redo.click();await expect(notes(page)).toHaveCount(26);
+  await expect.poll(async()=>JSON.parse(await getRaw(page)||'null')?.project.notes.length).toBe(26);
   const raw=await getRaw(page);
   const last=notes(page).last(), b=await last.boundingBox();
   await page.mouse.move(b.x+5,b.y+b.height/2);await page.mouse.down();
@@ -31,11 +32,13 @@ test('stale tab close never overwrites newer edit; stale save refuses and allows
   try{
     await open(a);await open(b);
     await a.mouse.click(100,450);await expect(notes(a)).toHaveCount(25);
+    await expect.poll(async()=>JSON.parse(await getRaw(a)||'null')?.project.notes.length).toBe(25);
     const raw=await getRaw(a);
     await b.close();
     expect(await getRaw(a)).toBe(raw);
     const c=await context.newPage();await open(c);
     await a.mouse.click(220,430);await expect(notes(a)).toHaveCount(26);
+    await expect.poll(async()=>JSON.parse(await getRaw(a)||'null')?.project.notes.length).toBe(26);
     const newer=await getRaw(a);
     await c.bringToFront();
     await c.getByRole('application',{name:'ピアノロール グリッド'}).focus();
@@ -123,6 +126,12 @@ test('closed queued tab leaves its committed data recoverable in the existing me
     await next.getByRole('button',{name:'退避データ 1 をバックアップ'}).click();
     expect(JSON.parse(await readFile(await(await download).path(),'utf8')).project.notes).toHaveLength(25);
     expect(await getRaw(next)).toBe(null);
+    await next.getByRole('button',{name:'退避データ 1 を復元',exact:true}).click();
+    await expect(notes(next)).toHaveCount(25);
+    await expect.poll(async()=>JSON.parse(await getRaw(next)||'null')?.project.notes.length).toBe(25);
+    await next.keyboard.press('Escape');
+    await next.getByRole('button',{name:'元に戻す',exact:true}).click();
+    await expect.poll(async()=>JSON.parse(await getRaw(next)||'null')?.project.notes.length).toBe(24);
   }finally{await context.close();}
 });
 test('lock request rejection does not write without exclusion',async({page})=>{
