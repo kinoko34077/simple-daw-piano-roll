@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { Project } from "./project";
 import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
@@ -6,6 +6,7 @@ import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, loadView, persistView } from "./v
 import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX } from "./timeline";
 import { makePlan, positionAt, eventsIn, envelopeTimes, type Plan } from "./playback";
+import { createVoice, releaseVoice, playbackGain, scrubGain, type Voice } from "./audio";
 import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, type Note } from "./edit";
 import {
   IconCheck,
@@ -304,7 +305,8 @@ export function App() {
   // Hold-to-audition voice: sounds only while the pointer is held down, its
   // frequency follows the note under the drag, and it stops the moment the
   // pointer is released (no fixed length, no sustain/release tail).
-  const voiceRef = useRef<{ osc: OscillatorNode; gain: GainNode } | null>(null);
+  const voiceRef = useRef<Voice | null>(null);
+  const [audioError, setAudioError] = useState(false);
   const playRef = useRef<{
     startCtx: number;
     plan: Plan;
@@ -315,14 +317,21 @@ export function App() {
   } | null>(null);
 
   const ensureAudio = () => {
-    if (!actxRef.current) {
+    try {
+    if (!actxRef.current || actxRef.current.state === "closed") {
       const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       actxRef.current = new AC();
       masterRef.current = actxRef.current.createGain();
       masterRef.current.gain.value = volume * 0.9;
       masterRef.current.connect(actxRef.current.destination);
     }
-    return actxRef.current;
+    const ctx = actxRef.current;
+    if (ctx.state !== "running") void ctx.resume().then(() => setAudioError(false)).catch(() => {
+      if (actxRef.current === ctx) { stopPlay(false); setAudioError(true); }
+    });
+    else setAudioError(false);
+    return ctx;
+    } catch { setAudioError(true); return null; }
   };
 
   useEffect(() => {
@@ -335,20 +344,15 @@ export function App() {
     const ctx = actxRef.current;
     const master = masterRef.current;
     if (!ctx || !master) return;
-    const osc = ctx.createOscillator();
-    osc.type = "sawtooth";
-    osc.frequency.value = freqOf(midi, cents);
-    const g = ctx.createGain();
+    const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(midi, cents), o => activeOscRef.current.delete(o));
     const { attack, release } = envelopeTimes(dur);
     g.gain.setValueAtTime(0.0001, when);
     g.gain.exponentialRampToValueAtTime(Math.max(0.001, vol), when + attack);
     g.gain.setValueAtTime(Math.max(0.001, vol), when + dur - release);
     g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
-    osc.connect(g).connect(master);
     osc.start(when);
     osc.stop(when + dur);
     activeOscRef.current.add(osc);
-    osc.onended = () => { activeOscRef.current.delete(osc); osc.disconnect(); g.disconnect(); };
   };
 
   // Metronome click: a short square blip, deliberately NOT the saw
@@ -359,19 +363,14 @@ export function App() {
     const ctx = actxRef.current;
     const master = masterRef.current;
     if (!ctx || !master) return;
-    const osc = ctx.createOscillator();
-    osc.type = "square";
-    osc.frequency.value = accent ? 1960 : 1318;
-    const g = ctx.createGain();
+    const { osc, gain: g } = createVoice(ctx, master, "square", accent ? 1960 : 1318, o => activeOscRef.current.delete(o));
     const peak = accent ? 0.2 : 0.12;
     g.gain.setValueAtTime(0.0001, when);
     g.gain.exponentialRampToValueAtTime(peak, when + 0.002);
     g.gain.exponentialRampToValueAtTime(0.0001, when + 0.045);
-    osc.connect(g).connect(master);
     osc.start(when);
     osc.stop(when + 0.06);
     activeOscRef.current.add(osc);
-    osc.onended = () => { activeOscRef.current.delete(osc); osc.disconnect(); g.disconnect(); };
   };
 
   const stopPreview = () => {
@@ -380,29 +379,19 @@ export function App() {
     voiceRef.current = null;
     const ctx = actxRef.current;
     if (!ctx) return;
-    const t = ctx.currentTime;
-    try {
-      // ~10ms fade only to avoid a click; no sustain or release tail.
-      v.gain.gain.cancelScheduledValues(t);
-      v.gain.gain.setTargetAtTime(0.0001, t, 0.003);
-      v.osc.stop(t + 0.03);
-    } catch { /* already stopped */ }
+    releaseVoice(ctx, v, 0.003);
   };
 
   const startPreview = (midi: number, cents: number) => {
     const ctx = ensureAudio();
-    void ctx.resume();
+    if (!ctx) return;
     stopPreview();
     const master = masterRef.current;
     if (!master) return;
-    const osc = ctx.createOscillator();
-    osc.type = "sawtooth";
-    osc.frequency.value = freqOf(midi, cents);
-    const g = ctx.createGain();
+    const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(midi, cents));
     const t = ctx.currentTime;
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(0.3, t + 0.006);
-    osc.connect(g).connect(master);
     osc.start();
     voiceRef.current = { osc, gain: g };
   };
@@ -422,7 +411,7 @@ export function App() {
   // lifts — no fixed-length sustain, and no retrigger while wiggling
   // inside the same note (leaving and re-entering re-arms it). Chords
   // sound together, and sounding notes are highlighted via scrubIds.
-  const scrubVoicesRef = useRef(new Map<string, { osc: OscillatorNode; gain: GainNode }>());
+  const scrubVoicesRef = useRef(new Map<string, Voice>());
 
   const stopScrubVoice = (id: string) => {
     const v = scrubVoicesRef.current.get(id);
@@ -430,12 +419,7 @@ export function App() {
     scrubVoicesRef.current.delete(id);
     const ctx = actxRef.current;
     if (!ctx) return;
-    const t = ctx.currentTime;
-    try {
-      v.gain.gain.cancelScheduledValues(t);
-      v.gain.gain.setTargetAtTime(0.0001, t, 0.004);
-      v.osc.stop(t + 0.03);
-    } catch { /* already stopped */ }
+    releaseVoice(ctx, v, 0.004);
   };
 
   const stopScrubAudition = () => {
@@ -446,7 +430,7 @@ export function App() {
   const updateScrubAudition = (pos: number) => {
     if (!scrubAudition) return;
     const ctx = ensureAudio();
-    void ctx.resume();
+    if (!ctx) return;
     const master = masterRef.current;
     if (!master) return;
     const active = projectRef.current.notes.filter(
@@ -456,16 +440,18 @@ export function App() {
     for (const id of [...scrubVoicesRef.current.keys()]) {
       if (!activeIds.has(id)) stopScrubVoice(id);
     }
+    const level = scrubGain(active.length);
     for (const n of active) {
-      if (scrubVoicesRef.current.has(n.id)) continue;
-      const osc = ctx.createOscillator();
-      osc.type = "sawtooth";
-      osc.frequency.value = freqOf(n.midi, n.cents);
-      const g = ctx.createGain();
+      const existing = scrubVoicesRef.current.get(n.id);
+      if (existing) {
+        existing.gain.gain.cancelScheduledValues(ctx.currentTime);
+        existing.gain.gain.setTargetAtTime(level, ctx.currentTime, 0.004);
+        continue;
+      }
+      const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(n.midi, n.cents));
       const t = ctx.currentTime;
       g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(0.22, t + 0.006);
-      osc.connect(g).connect(master);
+      g.gain.exponentialRampToValueAtTime(level, t + 0.006);
       osc.start();
       scrubVoicesRef.current.set(n.id, { osc, gain: g });
     }
@@ -516,9 +502,10 @@ export function App() {
 
   const startPlay = (fromStep: number, lead = 0.02) => {
     const ctx = ensureAudio();
-    void ctx.resume();
+    if (!ctx) return;
     cancelPlayback();
     const plan = makePlan(projectRef.current, loop, loopRange, fromStep, metroOn);
+    const level = playbackGain(plan);
     const state = {
       startCtx: ctx.currentTime + lead,
       plan,
@@ -551,7 +538,7 @@ export function App() {
         } else {
           const until = state.startCtx + (event.end - plan.start) * plan.secondsPerStep;
           const start = Math.max(when, ctx.currentTime);
-          if (until > start) tone(event.midi, event.cents, start, until - start, 0.42);
+          if (until > start) tone(event.midi, event.cents, start, until - start, level);
         }
       }
       state.scheduled = horizon;
@@ -599,7 +586,21 @@ export function App() {
     if (playing) startPlay(playStepRef.current);
   };
 
-  useEffect(() => () => stopPlay(true), []);
+  useEffect(() => {
+    const hide = () => {
+      if (document.visibilityState !== "hidden") return;
+      if (rulerRef.current?.scrubbing) stopPlay(false);
+      else { stopPreview(); stopScrubAudition(); }
+    };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      stopPlay(true);
+      const ctx = actxRef.current;
+      actxRef.current = null; masterRef.current = null;
+      if (ctx && ctx.state !== "closed") void ctx.close().catch(() => {});
+    };
+  }, []);
   useEffect(() => () => stopAutoScroll(), []);
 
   // ---------- view preferences ----------
@@ -1025,6 +1026,10 @@ export function App() {
     );
   };
   const liveSelIds = selRect ? notesInRect(selRect).map((n) => n.id) : null;
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const liveSet = new Set(liveSelIds ?? []);
+  const scrubSet = useMemo(() => new Set(scrubIds), [scrubIds]);
+  const strokePoints = useMemo(() => new Map(project.strokes.map(stroke => [stroke.id, stroke.points.map(pt => `${Math.max(0, pt.x * STEPS_PER_BEAT * cellW)},${(TOP_MIDI + 1 - pt.y) * rowH}`).join(" ")])), [project.strokes, cellW, rowH]);
 
   const posFromClient = (clientX: number, clientY: number) => {
     const rect = gridRef.current?.getBoundingClientRect();
@@ -2304,6 +2309,8 @@ export function App() {
         </div>
       )}
 
+      {audioError && <div role="status" className="shrink-0 bg-[var(--surface2)] px-2 py-1 text-xs text-red-300">音声を開始できませんでした。再生または試聴を再試行してください。</div>}
+
       {/* piano roll */}
       <div className="relative min-h-0 flex-1">
       <div ref={scrollRef} className="roll-scroll h-full touch-none overflow-auto" onScroll={onScrollSave}>
@@ -2576,7 +2583,7 @@ export function App() {
                 {project.strokes.map((s) => (
                   <polyline
                     key={s.id}
-                    points={strokeToPoints(s)}
+                    points={strokePoints.get(s.id)}
                     fill="none"
                     stroke={s.color}
                     strokeWidth={s.width}
@@ -2601,8 +2608,8 @@ export function App() {
 
               {/* notes */}
               {project.notes.map((n) => {
-                const sel = selectedIds.includes(n.id) || (liveSelIds?.includes(n.id) ?? false);
-                const scrubbing = scrubIds.includes(n.id);
+                const sel = selectedSet.has(n.id) || liveSet.has(n.id);
+                const scrubbing = scrubSet.has(n.id);
                 const sounding =
                   playing && playStep >= n.start && playStep < n.start + n.duration;
                 return (
