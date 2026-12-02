@@ -10,7 +10,9 @@ test('note creation, resize and snap respect the roll and true off mode',()=>{
   expect(createGeometry(60,127.9,1).duration).toBe(1);
   expect(resizeDuration(1.37,1.51,0)).toBeCloseTo(0.14,10);
   expect(resizeDuration(127,128,16)).toBe(1);
-  expect(quantizeSelected([n('a',126,4,60)],['a'],16)[0]).toMatchObject({start:112,duration:4});
+  expect(quantizeSelected([n('a',123.9,4,60)],['a'],16)[0]).toMatchObject({start:112,duration:4});
+  // Legacy out-of-range notes are not silently rewritten by quantize.
+  expect(quantizeSelected([n('a',126,4,60)],['a'],16)[0]).toMatchObject({start:126,duration:4});
 });
 test('group translation never collapses pitch/time intervals or trims copies',()=>{
   const group=[n('a',120,4,118),n('b',122,4,119)];
