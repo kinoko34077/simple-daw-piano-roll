@@ -103,3 +103,17 @@ test('touch placement, two-finger pan and horizontal pinch preserve note count',
     await expect(notes(page)).toHaveCount(25);
   } finally { await context.close(); }
 });
+
+test('imported original project round-trips without changing any note or memo value',async({page})=>{
+  const original=JSON.parse(await readFile(new URL('../../data/project-data.json',import.meta.url),'utf8')).project;
+  await page.setViewportSize({width:390,height:844});await open(page);
+  await bpm(page).click();await page.getByRole('button',{name:'BPMを上げる'}).click();
+  await page.getByRole('button',{name:'BPM調整を閉じる'}).click();
+  await page.getByRole('button',{name:'元に戻す',exact:true}).click();
+  const stored=()=>page.evaluate(k=>JSON.parse(localStorage.getItem(k)).project,key);
+  expect(await stored()).toEqual(original);
+  await page.reload();await expect(grid(page)).toBeVisible();
+  expect(await stored()).toEqual(original);
+  await expect(notes(page)).toHaveCount(original.notes.length);
+  await expect(page.getByRole('button',{name:'テキストメモ: '+original.texts[0].text})).toHaveCount(1);
+});
