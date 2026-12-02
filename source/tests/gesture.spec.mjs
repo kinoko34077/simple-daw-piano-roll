@@ -7,6 +7,7 @@ async function open(p){await p.goto('./');await expect(grid(p)).toBeVisible();}
 test('cancelled preset releases neither modify the note nor apply a new snap',async({page})=>{
   await page.setViewportSize({width:390,height:844});await open(page);
   await page.mouse.click(100,450);await expect(notes(page)).toHaveCount(25);
+  await expect.poll(async()=>JSON.parse(await raw(page)||'null')?.project.notes.length).toBe(25);
   const before=await raw(page);
   const cent=page.getByRole('button',{name:/^セントプリセット 現在/});
   const cb=await cent.boundingBox();
