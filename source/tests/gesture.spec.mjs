@@ -419,3 +419,84 @@ test('explicit cents commit is retained for new notes, cancellation and selectio
     await expect(tool).toHaveAttribute('data-input-cents','0');
   }finally{await context.close();}
 });
+
+
+test('toolbar pan tolerates vertical jitter, starts from gaps/disabled controls and reverses at the boundary',async({browser})=>{
+  const {context,page,send,get}=await touchFixture(browser,{sl:0});
+  try{
+    const roll=page.locator('.roll-scroll').last(),pos=()=>roll.evaluate(e=>({x:e.scrollLeft,y:e.scrollTop}));
+    const before=await pos(),original=await get();
+    const undo=page.getByRole('button',{name:'元に戻す',exact:true});await expect(undo).toBeDisabled();
+    const ub=await undo.boundingBox(),a={id:31,x:Math.round(ub.x+ub.width/2),y:Math.round(ub.y+ub.height/2)};
+    await send('touchStart',[a]);await send('touchMove',[{...a,y:a.y+14}]);
+    await send('touchMove',[{...a,x:a.x-8,y:a.y+14}]);
+    await expect.poll(async()=> (await pos()).x).toBeGreaterThanOrEqual(6);
+    await send('touchEnd',[]);
+    expect((await pos()).y).toBe(before.y);expect(await get()).toEqual(original);
+    const top=page.locator('[data-roll-pan-toolbar]').first();
+    const b=await top.boundingBox(),p={id:32,x:Math.round(b.x+2),y:Math.round(b.y+b.height/2)};
+    await roll.evaluate(e=>{e.scrollLeft=0;});
+    // Start in the row padding, overdrag at the left edge, then reverse.
+    await send('touchStart',[p]);await send('touchMove',[{...p,x:p.x+65}]);
+    expect((await pos()).x).toBe(0);
+    await send('touchMove',[{...p,x:p.x+45}]);await expect.poll(async()=> (await pos()).x).toBeGreaterThanOrEqual(19);
+    await send('touchEnd',[]);
+    await expect(page.getByRole('button',{name:'再生',exact:true})).toBeVisible();
+    expect(await get()).toEqual(original);
+  }finally{await context.close();}
+});
+
+test('note pencil double tap deletes only an existing target and Undo restores it',async({browser})=>{
+  const {context,page,send,get,anchor}=await touchFixture(browser,{sl:0});
+  try{
+    const b=await anchor.boundingBox(),p={id:41,x:Math.round(b.x+12),y:Math.round(b.y+b.height/2)};
+    await send('touchStart',[p]);await send('touchEnd',[]);
+    await expect(anchor).toBeVisible();
+    // The second completed tap of the same existing note deletes.
+    await send('touchStart',[p]);await send('touchEnd',[]);
+    await expect.poll(async()=> (await get()).length).toBe(0);
+    await page.getByRole('button',{name:'元に戻す',exact:true}).click();
+    await expect.poll(get).toEqual([{id:'anchor',midi:60,start:4,duration:4,cents:33}]);
+    const q=await anchor.boundingBox();
+    await page.mouse.dblclick(q.x+12,q.y+q.height/2);
+    await expect.poll(async()=> (await get()).length).toBe(0);
+    await page.mouse.dblclick(120,350);
+    await expect.poll(async()=> (await get()).length).toBe(1);
+  }finally{await context.close();}
+});
+
+test('long press tooltip stays for about one second after release without activating the control',async({page})=>{
+  await page.setViewportSize({width:390,height:844});await open(page);
+  const select=page.getByRole('button',{name:/^ツール: 選択/}),b=await select.boundingBox();
+  const tip=page.getByRole('tooltip');
+  await page.mouse.move(b.x+b.width/2,b.y+b.height/2);await page.mouse.down();
+  await expect(tip).toBeVisible();await page.mouse.up();
+  await expect(tip).toBeVisible();
+  await expect(select).toHaveAttribute('aria-pressed','false');
+  await page.waitForTimeout(450);await expect(tip).toBeVisible();
+  await expect(tip).not.toBeVisible({timeout:1500});
+  await select.click();await expect(select).toHaveAttribute('aria-pressed','true');
+});
+
+test('settings close on outside touch without losing committed BPM or blocking the next action',async({page})=>{
+  await page.setViewportSize({width:390,height:844});await open(page);
+  const bpm=page.getByRole('button',{name:/^BPM \d/}),menu=page.getByRole('button',{name:/^メニュー\(音量/});
+  await bpm.click();const popup=page.getByRole('dialog',{name:'BPM調整'});
+  const field=page.getByRole('spinbutton',{name:'BPM',exact:true});await field.fill('123');
+  await expect(popup).toBeVisible();
+  await page.getByRole('button',{name:'BPMを上げる'}).click();
+  await expect(popup).toBeVisible();
+  await field.fill('135');
+  const tool=page.getByRole('button',{name:'ツール: ノート',exact:true});
+  // Use a control outside the popover footprint to exercise click-through.
+  await page.getByRole('button',{name:'停止',exact:true}).click();
+  await expect(popup).not.toBeVisible();
+  await expect(bpm).toHaveText('135');
+  await expect.poll(async()=>JSON.parse(await raw(page)||'null')?.project.bpm).toBe(135);
+  await menu.click();await expect(page.getByRole('dialog',{name:'メニュー',exact:true})).toBeVisible();
+  await bpm.click();await expect(page.getByRole('dialog',{name:'メニュー',exact:true})).not.toBeVisible();
+  await expect(popup).toBeVisible();await bpm.click();await expect(popup).not.toBeVisible();
+  const magnet=page.getByRole('button',{name:/^クオンタイズ\(磁石\)/});
+  await magnet.press('Enter');await expect(page.getByRole('listbox',{name:/^クオンタイズ一覧/})).toBeVisible();
+  await tool.click();await expect(page.getByRole('listbox',{name:/^クオンタイズ一覧/})).not.toBeVisible();
+});
