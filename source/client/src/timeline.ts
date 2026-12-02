@@ -9,3 +9,13 @@ export const TOP_MIDI = 119;
 export const GEOMETRY_EPS = 1e-9;
 export const BPM_MIN = 40;
 export const BPM_MAX = 240;
+
+export type Geometry = { midi: number; start: number; duration: number };
+export function visibleDuration(n: Geometry): number {
+  return Math.max(0, Math.min(n.duration, TOTAL_STEPS - n.start));
+}
+export function validGeometry(n: Geometry): boolean {
+  return Number.isInteger(n.midi) && n.midi >= BOTTOM_MIDI && n.midi <= TOP_MIDI &&
+    Number.isFinite(n.start) && Number.isFinite(n.duration) && n.start >= 0 && n.duration > 0 &&
+    n.start + n.duration <= TOTAL_STEPS + GEOMETRY_EPS;
+}

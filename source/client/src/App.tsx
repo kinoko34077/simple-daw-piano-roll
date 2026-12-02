@@ -4,7 +4,7 @@ import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
 import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, loadView, persistView } from "./view";
 import { encodeMidi } from "./midi";
-import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX } from "./timeline";
+import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry } from "./timeline";
 import { makePlan, positionAt, eventsIn, envelopeTimes, type Plan } from "./playback";
 import { createVoice, releaseVoice, playbackGain, scrubGain, type Voice } from "./audio";
 import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, type Note } from "./edit";
@@ -135,6 +135,7 @@ type Drag =
 
 export function App() {
   const { project, projectRef, setProject, beginEdit, finishEdit, undoProject, redoProject, histState, loadError, reload, saveState, saveError, retrySave, backup } = useProjectState();
+  const overflowCount = useMemo(() => project.notes.filter(n => !validGeometry(n)).length, [project.notes]);
   const [initialView] = useState(loadView);
   const [viewSaveFailed, setViewSaveFailed] = useState(false);
 
@@ -978,7 +979,7 @@ export function App() {
     const viewH = Math.max(1, sc.clientHeight - RULER_H - 8);
     const ns = project.notes;
     const s0 = ns.length ? Math.min(...ns.map((n) => n.start)) : 0;
-    const s1 = ns.length ? Math.max(...ns.map((n) => n.start + n.duration)) : TOTAL_STEPS;
+    const s1 = ns.length ? Math.max(...ns.map((n) => n.start + visibleDuration(n))) : TOTAL_STEPS;
     const mLo = ns.length ? Math.min(...ns.map((n) => n.midi)) : BOTTOM_MIDI;
     const mHi = ns.length ? Math.max(...ns.map((n) => n.midi)) : TOP_MIDI;
     const nw = clamp(viewW / Math.max(1, s1 - s0), CELL_MIN, CELL_MAX);
@@ -1373,8 +1374,9 @@ export function App() {
       // Resize grab zone: the visual edge stays thin, but the touch
       // target is ~16px (or half the note, whichever is smaller) so the
       // right edge is grabbable with a fingertip.
-      const resizeZone = Math.min(hit.duration / 2, Math.max(16, cellW * 0.6) / cellW);
-      if (pos.stepFloat > hit.start + hit.duration - resizeZone) {
+      const shown = visibleDuration(hit);
+      const resizeZone = Math.min(shown / 2, Math.max(16, cellW * 0.6) / cellW);
+      if (pos.stepFloat > hit.start + shown - resizeZone) {
         dragRef.current = { kind: "resize", id: hit.id };
         startPreview(hit.midi, hit.cents);
       } else {
@@ -1942,13 +1944,14 @@ export function App() {
             <button
               type="button"
               title="メニュー"
-              aria-label="メニュー(音量・ズーム・移動・書き出し)"
+              aria-label={`メニュー(音量・ズーム・移動・書き出し)${overflowCount ? ` 旧版の終端超過 ${overflowCount}件` : ""}`}
               aria-expanded={menuOpen}
               {...tipProps("menu", "メニュー(音量・ズーム・移動・書き出し)")}
               onClick={() => { if (tipClickGuard("menu")) return; setMenuOpen((v) => !v); setBpmOpen(false); }}
-              className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface2)] text-base font-bold text-[var(--text)]"
+              className="relative flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface2)] text-base font-bold text-[var(--text)]"
             >
               <IconMenuDots size={18} />
+              {overflowCount > 0 && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#ffb454] px-0.5 text-[10px] text-black">!</span>}
             </button>
           </span>
 
@@ -2259,6 +2262,10 @@ export function App() {
             <p className="mt-3 text-xs text-[var(--dim)]">
               ノート {project.notes.length} 件 / メモ {project.strokes.length + project.texts.length} 件 ・ {saveState}{viewSaveFailed ? " / 表示設定の保存失敗" : ""}
             </p>
+            {overflowCount > 0 && <div role="status" className="mt-1 rounded bg-[var(--surface)] p-2 text-xs text-[#ffb454]">
+              旧版の終端超過 {overflowCount}件：元の音価を保持。移動または右端で修正できます。
+              <button type="button" onClick={backup} className="ml-1 underline">バックアップ</button>
+            </div>}
             {saveError && <div role="alert" className="text-xs mt-1 text-red-300">{saveError} <button type="button" onClick={backup} className="underline">編集データをバックアップ</button></div>}
 
             <div className="mt-3 flex gap-2 border-t border-[var(--border)] pt-3">
@@ -2609,6 +2616,7 @@ export function App() {
 
               {/* notes */}
               {project.notes.map((n) => {
+                const shown = visibleDuration(n);
                 const sel = selectedSet.has(n.id) || liveSet.has(n.id);
                 const scrubbing = scrubSet.has(n.id);
                 const sounding =
@@ -2635,7 +2643,7 @@ export function App() {
                     style={{
                       left: n.start * cellW + Math.min(1, cellW / 4),
                       top: (TOP_MIDI - n.midi) * rowH + Math.min(1.5, rowH / 4),
-                      width: Math.max(1, n.duration * cellW - Math.min(2, n.duration * cellW / 2)),
+                      width: Math.max(1, shown * cellW - Math.min(2, shown * cellW / 2)),
                       height: Math.max(1, rowH - Math.min(3, rowH / 2)),
                       // The note wears its cents colour (same shared
                       // CENT_DEFS the preset buttons use; 0¢ = the
@@ -2644,7 +2652,7 @@ export function App() {
                       // below, so state never hides the cents colour.
                       background: centColor(n.cents),
                       borderColor: sel ? "#e07b00" : "rgba(0,0,0,0.35)",
-                      borderWidth: Math.min(sel ? 2 : 1, rowH / 4, Math.max(0.25, n.duration * cellW / 4)),
+                      borderWidth: Math.min(sel ? 2 : 1, rowH / 4, Math.max(0.25, shown * cellW / 4)),
                       // State is never colour-only: selection = thick
                       // border + outer ring, sounding (playback) = white
                       // ring + brightness, scrub-audition = teal ring.
@@ -2671,7 +2679,7 @@ export function App() {
                         const name = noteName(n.midi);
                         const centsTxt =
                           n.cents !== 0 ? ` ${n.cents > 0 ? "+" : ""}${n.cents}¢` : "";
-                        const w = Math.max(1, n.duration * cellW - Math.min(2, n.duration * cellW / 2));
+                        const w = Math.max(1, shown * cellW - Math.min(2, shown * cellW / 2));
                         let fs = clamp(Math.floor((rowH - Math.min(3, rowH / 2)) * 0.85), 6, 11);
                         const fits = (t: string, s: number) => t.length * s * 0.62 <= w - 2;
                         const full = name + centsTxt;

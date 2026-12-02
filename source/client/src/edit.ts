@@ -1,11 +1,10 @@
 import type { Project } from "./project";
-import { TOTAL_STEPS, STEPS_PER_BEAT, STEPS_PER_BAR, TOP_MIDI, BOTTOM_MIDI, GEOMETRY_EPS } from "./timeline";
-export { TOP_MIDI, BOTTOM_MIDI } from "./timeline";
+import { TOTAL_STEPS, STEPS_PER_BEAT, STEPS_PER_BAR, TOP_MIDI, BOTTOM_MIDI, GEOMETRY_EPS, validGeometry, type Geometry } from "./timeline";
+export { TOP_MIDI, BOTTOM_MIDI, validGeometry } from "./timeline";
 
 export const MIN_DURATION = STEPS_PER_BEAT / 480; // one MIDI tick; not a snap grid
 export const FREE_NUDGE = 0.25;
 export type Note = Project["notes"][number];
-type Geometry = Pick<Note, "midi" | "start" | "duration">;
 type SnapMode = "floor" | "round" | "ceil";
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const EPS = GEOMETRY_EPS;
@@ -29,16 +28,15 @@ export function resizeDuration(start: number, end: number, snap: number): number
   const result = timeBetween(end, minEnd, TOTAL_STEPS, snap, "ceil");
   return result === null ? null : result - start;
 }
-export function validGeometry(n: Geometry): boolean {
-  return Number.isInteger(n.midi) && n.midi >= BOTTOM_MIDI && n.midi <= TOP_MIDI &&
-    Number.isFinite(n.start) && Number.isFinite(n.duration) && n.start >= 0 && n.duration > 0 &&
-    n.start + n.duration <= TOTAL_STEPS + EPS;
-}
 function groupBounds(group: Geometry[]) {
-  if (!group.length || !group.every(validGeometry)) return null;
+  if (!group.length || !group.every(n => Number.isInteger(n.midi) && n.midi >= BOTTOM_MIDI && n.midi <= TOP_MIDI &&
+      Number.isFinite(n.start) && n.start >= 0 && n.start < TOTAL_STEPS &&
+      Number.isFinite(n.duration) && n.duration > 0 && n.duration <= TOTAL_STEPS)) return null;
+  const loTime = -Math.min(...group.map(n => n.start));
+  const hiTime = TOTAL_STEPS - Math.max(...group.map(n => n.start + n.duration));
+  if (hiTime < loTime - EPS) return null;
   return {
-    loTime: -Math.min(...group.map(n => n.start)),
-    hiTime: Math.max(0, TOTAL_STEPS - Math.max(...group.map(n => n.start + n.duration))),
+    loTime, hiTime: Math.max(loTime, hiTime),
     loPitch: BOTTOM_MIDI - Math.min(...group.map(n => n.midi)),
     hiPitch: TOP_MIDI - Math.max(...group.map(n => n.midi)),
   };
@@ -47,7 +45,7 @@ export function dragDelta(group: Geometry[], anchor: Geometry, time: number, mid
   const b = groupBounds(group);
   if (!b) return { time: 0, pitch: 0 };
   const target = timeBetween(time, anchor.start + b.loTime, anchor.start + b.hiTime, snap, "round");
-  return { time: target === null ? 0 : target - anchor.start, pitch: clamp(Math.round(midi) - anchor.midi, b.loPitch, b.hiPitch) };
+  return target === null ? { time: 0, pitch: 0 } : { time: target - anchor.start, pitch: clamp(Math.round(midi) - anchor.midi, b.loPitch, b.hiPitch) };
 }
 export function translateSelected(notes: Note[], ids: string[], time: number, pitch: number): Note[] {
   const set = new Set(ids), group = notes.filter(n => set.has(n.id)), b = groupBounds(group);

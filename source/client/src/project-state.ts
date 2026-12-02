@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Project } from "./project";
+import { legacyGeometry, type Project } from "./project";
 import { PROJECT_STORAGE_KEY, readProject, writeProject, downloadProjectBackup } from "./api";
 
 type Kind = "gesture" | "text" | "bpm" | "bpm-slider";
@@ -7,8 +7,8 @@ type Edit = { kind: Kind; before: Project };
 type Update = Project | ((p: Project) => Project);
 const empty = (): Project => ({ bpm: 120, notes: [], strokes: [], texts: [] });
 const read = () => {
-  try { return { ...readProject(), error: false }; }
-  catch { return { project: empty(), updatedAt: null, raw: null, error: true }; }
+  try { const next = readProject(); return { ...next, legacy: legacyGeometry(next.project), error: false }; }
+  catch { return { project: empty(), updatedAt: null, raw: null, legacy: new Map<string,string>(), error: true }; }
 };
 const same = (a: Project,b: Project) => a === b ||
   (a.bpm === b.bpm && a.notes === b.notes && a.strokes === b.strokes && a.texts === b.texts);
@@ -23,6 +23,7 @@ export function useProjectState() {
   const committedRef = useRef(project);
   const savedRef = useRef(project);
   const rawRef = useRef(initial.raw);
+  const legacyRef = useRef(initial.legacy);
   const loaded = useRef(!initial.error);
   const active = useRef<Edit | null>(null);
   const history = useRef<{past:Project[];future:Project[]}>({past:[],future:[]});
@@ -32,7 +33,7 @@ export function useProjectState() {
   const save = (p: Project) => {
     if (!loaded.current || p === savedRef.current) return;
     try {
-      rawRef.current = writeProject(p, rawRef.current);
+      rawRef.current = writeProject(p, rawRef.current, legacyRef.current);
       savedRef.current = p;
       setSaveState("端末内に保存済み");
       setSaveError(null);
@@ -90,7 +91,7 @@ export function useProjectState() {
   const reload = () => {
     const next=read();
     if (next.error) { setLoadError(true); return; }
-    active.current=null; loaded.current=true; rawRef.current=next.raw;
+    active.current=null; loaded.current=true; rawRef.current=next.raw; legacyRef.current=next.legacy;
     committedRef.current=next.project; savedRef.current=next.project;
     history.current={past:[],future:[]}; publish(next.project); sync();
     setLoadError(false); setSaveError(null); setSaveState("読み込み完了");
