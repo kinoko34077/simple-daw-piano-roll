@@ -98,3 +98,80 @@ test('memo strokes stay in the roll even when captured pointer leaves its edges'
   expect(stroke.points.length).toBeGreaterThan(1);
   for(const pt of stroke.points){expect(pt.x).toBeGreaterThanOrEqual(0);expect(pt.x).toBeLessThanOrEqual(32);expect(pt.y).toBeGreaterThanOrEqual(0);expect(pt.y).toBeLessThanOrEqual(120);}
 });
+
+async function touchFixture(browser,fixture) {
+  const context=await browser.newContext({viewport:{width:390,height:844},hasTouch:true,isMobile:true});
+  const page=await context.newPage();
+  await page.addInitScript(({key,fixture})=>{
+    localStorage.setItem(key,JSON.stringify({updatedAt:null,project:{bpm:120,notes:[{id:'anchor',midi:60,start:4,duration:4,cents:33}],texts:[],strokes:[]}}));
+    localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:18,rowH:20,sl:fixture.sl,st:800,snapIdx:1}));
+  },{key,fixture});
+  await open(page);
+  const cdp=await context.newCDPSession(page);
+  const send=async(type,touchPoints)=>{await cdp.send('Input.dispatchTouchEvent',{type,touchPoints});await page.waitForTimeout(60);};
+  const get=async()=>JSON.parse(await raw(page)).project.notes;
+  const anchor=page.locator('[data-note-id="anchor"]');
+  return {context,page,send,get,anchor};
+}
+test('V01 real single-touch move and right-edge resize preserve note identity and cents',async({browser})=>{
+  const {context,page,send,get,anchor}=await touchFixture(browser,{sl:0});
+  try{
+    let b=await anchor.boundingBox();
+    const a={id:1,x:Math.round(b.x+10),y:Math.round(b.y+b.height/2)};
+    await send('touchStart',[a]);
+    await send('touchMove',[{...a,x:a.x+36,y:a.y-20}]);
+    await send('touchEnd',[]);
+    await expect.poll(async()=> (await get())[0]).toMatchObject({id:'anchor',start:6,midi:61,duration:4,cents:33});
+    b=await anchor.boundingBox();
+    const edge={id:2,x:Math.round(b.x+b.width-3),y:Math.round(b.y+b.height/2)};
+    await send('touchStart',[edge]);
+    await send('touchMove',[{...edge,x:edge.x+36}]);
+    await send('touchEnd',[]);
+    await expect.poll(async()=> (await get())[0]).toMatchObject({id:'anchor',start:6,midi:61,duration:6,cents:33});
+    await page.reload();
+    await expect(anchor).toBeVisible();
+    expect(await get()).toEqual([{id:'anchor',start:6,midi:61,duration:6,cents:33}]);
+  }finally{await context.close();}
+});
+test('V02 second finger cancels an actual in-progress note move before pan; subsequent move works',async({browser})=>{
+  const {context,page,send,get,anchor}=await touchFixture(browser,{sl:0});
+  try{
+    const b=await anchor.boundingBox();
+    const a={id:1,x:Math.round(b.x+10),y:Math.round(b.y+b.height/2)},moved={...a,x:a.x+36,y:a.y-20};
+    const before=await raw(page);
+    await send('touchStart',[a]);await send('touchMove',[moved]);
+    await expect.poll(async()=> (await anchor.boundingBox()).x).toBeGreaterThan(b.x+30);
+    expect(await raw(page)).toBe(before);
+    const second={id:2,x:290,y:500};
+    await send('touchStart',[moved,second]);
+    await expect.poll(async()=> (await anchor.boundingBox()).x).toBeCloseTo(b.x,0);
+    expect(await raw(page)).toBe(before);
+    await send('touchMove',[{...moved,x:moved.x-25,y:moved.y-20},{...second,x:second.x-25,y:second.y-20}]);
+    await send('touchEnd',[]);
+    expect(await get()).toEqual([{id:'anchor',midi:60,start:4,duration:4,cents:33}]);
+    const next=await anchor.boundingBox(),p={id:3,x:Math.round(next.x+10),y:Math.round(next.y+next.height/2)};
+    await send('touchStart',[p]);await send('touchMove',[{...p,x:p.x+18}]);await send('touchEnd',[]);
+    await expect.poll(async()=> (await get())[0].start).toBe(5);
+  }finally{await context.close();}
+});
+test('V03 diagonal pinch uses independent axes and maintains score anchor; keys pinch vertically',async({browser})=>{
+  const {context,page,send,get}=await touchFixture(browser,{sl:200});
+  try{
+    const g=grid(page);
+    const rect=()=>g.evaluate(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height};});
+    const before=await rect(),mid={x:180,y:350};
+    const anchorX=(mid.x-before.x)/before.w,anchorY=(mid.y-before.y)/before.h;
+    const a={id:1,x:130,y:300},b={id:2,x:230,y:400};
+    await send('touchStart',[a,b]);await send('touchMove',[{...a,x:110,y:280},{...b,x:250,y:420}]);await send('touchEnd',[]);
+    const after=await rect();
+    expect(after.w/before.w).toBeCloseTo(1.4,2);expect(after.h/before.h).toBeCloseTo(1.4,2);
+    expect(Math.abs(after.x+anchorX*after.w-mid.x)).toBeLessThan(2);
+    expect(Math.abs(after.y+anchorY*after.h-mid.y)).toBeLessThan(2);
+    const k1={id:3,x:20,y:300},k2={id:4,x:20,y:400};
+    await send('touchStart',[k1,k2]);await send('touchMove',[{...k1,y:280},{...k2,y:420}]);await send('touchEnd',[]);
+    const end=await rect();
+    expect(end.w).toBeCloseTo(after.w,0);expect(end.h/after.h).toBeCloseTo(1.4,2);
+    expect(Math.abs(end.y+(350-after.y)/after.h*end.h-350)).toBeLessThan(2);
+    expect(await get()).toHaveLength(1);
+  }finally{await context.close();}
+});
