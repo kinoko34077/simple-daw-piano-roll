@@ -219,6 +219,7 @@ export function App() {
   const [viewSaveFailed, setViewSaveFailed] = useState(false);
 
   const [tool, setTool] = useState<Tool>("note");
+  const [inputCents, setInputCents] = useState(initialView.inputCents ?? 0);
   const [memoColor, setMemoColor] = useState<string>(MEMO_COLORS[0] ?? "#FF7EB6");
   const [snapIdx, setSnapIdx] = useState(initialView.snapIdx ?? 1); // SNAP_ITEMS index; default "Step"
   const snapOn = snapIdx > 0; // "(none)" selected = magnet off
@@ -272,6 +273,8 @@ export function App() {
   const tipTimerRef = useRef<number | null>(null);
   const tipStartRef = useRef<{ x: number; y: number } | null>(null);
   const tipSuppressRef = useRef<string | null>(null);
+  const toolbarDragRef = useRef<{ id: number; x: number; y: number; sl: number; mode: "pending" | "pan" | "cancel" } | null>(null);
+  const toolbarSuppressClickRef = useRef(false);
 
   const [loop, setLoop] = useState(initialView.loop ?? true);
   const [volume, setVolume] = useState(initialView.volume ?? 0.7);
@@ -325,8 +328,8 @@ export function App() {
   // ---------- view preferences ----------
   useEffect(() => {
     setViewSaveFailed(!persistView({ cellW, rowH, metro: metroOn, paletteMin, snapIdx, followPlay,
-      showLabels, scrubAudition, showMemos, loop, loopRange, volume }));
-  }, [cellW, rowH, metroOn, paletteMin, snapIdx, followPlay, showLabels, scrubAudition, showMemos, loop, loopRange, volume]);
+      showLabels, scrubAudition, showMemos, loop, loopRange, volume, inputCents }));
+  }, [cellW, rowH, metroOn, paletteMin, snapIdx, followPlay, showLabels, scrubAudition, showMemos, loop, loopRange, volume, inputCents]);
   useEffect(() => {
     const flushScroll = () => { const sc = scrollRef.current; if (sc) persistView({ sl: sc.scrollLeft, st: sc.scrollTop }); };
     window.addEventListener("pagehide", flushScroll);
@@ -445,6 +448,7 @@ export function App() {
   };
   // Cents edits from the inspector apply to every selected note.
   const applyCents = (cents: number) => {
+    setInputCents(cents);
     const ids = new Set(selectedIds.length > 0 ? selectedIds : primaryId ? [primaryId] : []);
     if (!ids.size) return;
     setProject(p => ({ ...p, notes: mapChanged(p.notes, n => ids.has(n.id) ? patchItem(n, { cents }) : n) }));
@@ -542,7 +546,7 @@ export function App() {
     onOpen: button => {
       const r = button.getBoundingClientRect();
       setMagnetAnchor({
-        left: clamp(r.left, 4, Math.max(4, window.innerWidth - 184)),
+        left: Math.max(4, r.left),
         top: r.bottom + 4,
       });
     },
@@ -729,7 +733,7 @@ export function App() {
   const createNoteAt = (midi: number, stepFloat: number, dragEnd?: number): Note => {
     const geometry = createGeometry(midi, stepFloat, snapStep);
     const duration = dragEnd === undefined ? geometry.duration : resizeDuration(geometry.start, dragEnd, snapStep) ?? geometry.duration;
-    const n: Note = { id: uid(), ...geometry, duration, cents: 0 };
+    const n: Note = { id: uid(), ...geometry, duration, cents: inputCents };
     setProject((p) => ({ ...p, notes: [...p.notes, n] }));
     setSelectedIds([n.id]);
     setPrimaryId(n.id);
@@ -842,7 +846,7 @@ export function App() {
 
   // One pointer lifetime for the complete roll, including keys and memo overlays.
   const registerRollPointer = (e: React.PointerEvent, capture: HTMLElement): boolean => {
-    if (e.pointerType === "mouse" && e.button !== 0) return false;
+    if (toolbarDragRef.current || (e.pointerType === "mouse" && e.button !== 0)) return false;
     const points = pointersRef.current;
     if (points.has(e.pointerId)) return false;
     points.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -987,7 +991,7 @@ export function App() {
     // (create + resize), or a long-press (range selection)
     takeDragSnapshot();
     dragRef.current = { kind: "pending", x: pos.x, y: pos.y, midi: pos.midi, stepFloat: pos.stepFloat };
-    startPreview(pos.midi, 0);
+    startPreview(pos.midi, inputCents);
     armLongPress(pos.x, pos.y);
   };
 
@@ -1205,6 +1209,14 @@ export function App() {
   // must abandon an unfinished edit and stop any held audition.
   const abandonRollRef = useRef<(id?: number) => void>(() => {});
   abandonRollRef.current = (id?: number) => {
+    const toolbarDrag = toolbarDragRef.current;
+    if (toolbarDrag && (id === undefined || toolbarDrag.id === id)) {
+      toolbarDragRef.current = null;
+      toolbarSuppressClickRef.current = true;
+      if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = null;
+      setTip(null);
+    }
     if (id !== undefined && !pointersRef.current.has(id)) return;
     if (id === undefined) {
       pointersRef.current.clear();
@@ -1368,24 +1380,67 @@ export function App() {
     onContextMenu: (e: ReactMouseEvent<HTMLElement>) => e.preventDefault(),
   });
 
-  // Icon-only tool button: 32dp visual, selected state shown by colour
+  // Ordinary toolbar buttons act as a horizontal roll pan surface after
+  // a drag threshold. Magnet/list and popover controls retain their own gestures.
+  const moveToolbarPan = (e: ReactPointerEvent<HTMLElement>) => {
+    const drag = toolbarDragRef.current;
+    if (!drag || drag.id !== e.pointerId) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (drag.mode === "pending" && Math.hypot(dx, dy) > MOVE_THRESHOLD) {
+      drag.mode = Math.abs(dx) >= Math.abs(dy) ? "pan" : "cancel";
+      toolbarSuppressClickRef.current = true;
+      clearTipTimer(); setTip(null);
+    }
+    if (drag.mode === "pan" && scrollRef.current) scrollRef.current.scrollLeft = drag.sl - dx;
+  };
+  const endToolbarPan = (e: ReactPointerEvent<HTMLElement>) => {
+    if (toolbarDragRef.current?.id !== e.pointerId) return;
+    if (e.type === "pointerup") moveToolbarPan(e);
+    else { toolbarSuppressClickRef.current = true; clearTipTimer(); setTip(null); }
+    toolbarDragRef.current = null;
+  };
+  const toolbarPanProps = {
+    onPointerDownCapture: (e: ReactPointerEvent<HTMLElement>) => {
+      if (toolbarDragRef.current || pointersRef.current.size > 0 || !e.isPrimary || e.button !== 0) return;
+      toolbarSuppressClickRef.current = false;
+      const target = e.target instanceof Element ? e.target : null;
+      const button = target?.closest("button");
+      if (!button || button.disabled || button === magnetList.buttonRef.current || button.closest('[role="dialog"],[role="listbox"]')) return;
+      toolbarDragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, sl: scrollRef.current?.scrollLeft ?? 0, mode: "pending" };
+      try { button.setPointerCapture(e.pointerId); } catch { /* native capture unavailable */ }
+    },
+    onPointerMoveCapture: moveToolbarPan,
+    onPointerUpCapture: endToolbarPan,
+    onPointerCancelCapture: endToolbarPan,
+    onLostPointerCapture: endToolbarPan,
+    onClickCapture: (e: ReactMouseEvent<HTMLElement>) => {
+      if (e.detail !== 0 && toolbarSuppressClickRef.current) {
+        toolbarSuppressClickRef.current = false;
+        e.preventDefault(); e.stopPropagation();
+      }
+    },
+  };
+
+  // Icon-only tool button: selected state shown by colour
   // + underline dot (no text label taking width; name lives in
   // aria-label / title and in the long-press tooltip).
   const toolBtn = (t: Tool, icon: ReactNode, label: string) => (
     <button
       key={t}
       type="button"
-      title={label}
+      title={t === "note" ? `${label} (入力 ${inputCents > 0 ? "+" : ""}${inputCents}¢)` : label}
       aria-label={`ツール: ${label}`}
+      data-input-cents={t === "note" ? inputCents : undefined}
       aria-pressed={tool === t}
-      {...tipProps(`tool-${t}`, label)}
+      {...tipProps(`tool-${t}`, t === "note" ? `${label} (入力 ${inputCents > 0 ? "+" : ""}${inputCents}¢)` : label)}
       onClick={() => {
         if (tipClickGuard(`tool-${t}`)) return;
         if (t !== tool) completedTapRef.current = null;
         setTool(t);
         setConfirmClear(null);
       }}
-      className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[15px] ${
+      style={t === "note" && tool === t ? { background: centColor(inputCents) } : undefined}
+      className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[0.9375rem] ${
         tool === t ? "bg-[#b6f09c] text-black" : "bg-[var(--surface2)] text-[var(--text)]"
       }`}
     >
@@ -1410,7 +1465,7 @@ export function App() {
         if (tipClickGuard(label)) return;
         onClick();
       }}
-      className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[15px] disabled:opacity-40 ${
+      className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[0.9375rem] disabled:opacity-40 ${
         opts?.accent || opts?.pressed ? "bg-[#5eead4] font-bold text-black" : "bg-[var(--surface2)] text-[var(--text)]"
       }`}
     >
@@ -1451,7 +1506,7 @@ export function App() {
         {/* row 1: transport + BPM (number only) + follow + help + menu.
             The seek bar is gone as its own row — seeking lives on the
             ruler, which also shows progress and the loop range. */}
-        <div className="relative flex h-[44px] items-center gap-0.5 px-1.5">
+        <div {...toolbarPanProps} data-roll-pan-toolbar className="relative flex h-11 items-center gap-0.5 px-1.5">
           <button
             type="button"
             aria-label={playing ? "一時停止" : "再生"}
@@ -1479,7 +1534,7 @@ export function App() {
             aria-label={`BPM ${project.bpm}(タップで調整)`}
             aria-expanded={bpmOpen}
             onClick={() => { setBpmOpen((v) => !v); setMenuOpen(false); }}
-            className={`flex h-8 shrink-0 items-center rounded-lg px-1.5 font-mono text-[13px] ${
+            className={`flex h-8 shrink-0 items-center rounded-lg px-1.5 font-mono text-[0.8125rem] ${
               metroFlash
                 ? metroAccent
                   ? "bg-[#ffb454] font-bold text-black"
@@ -1512,7 +1567,7 @@ export function App() {
               className="relative flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface2)] text-base font-bold text-[var(--text)]"
             >
               <IconMenuDots size={18} />
-              {(overflowCount > 0 || recoveries.length > 0) && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#ffb454] px-0.5 text-[10px] text-black">!</span>}
+              {(overflowCount > 0 || recoveries.length > 0) && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#ffb454] px-0.5 text-[0.625rem] text-black">!</span>}
             </button>
           </span>
 
@@ -1591,7 +1646,7 @@ export function App() {
 
         {/* row 2: icon-only toolbar (tools + undo/redo + snap). Rare
             actions live in the … menu or the selection sheet. */}
-        <div className="roll-scroll flex h-[40px] flex-nowrap items-center gap-0.5 overflow-x-auto border-t border-[var(--border)] px-1">
+        <div {...toolbarPanProps} data-roll-pan-toolbar className="roll-scroll flex h-10 flex-nowrap items-center gap-0.5 overflow-x-auto border-t border-[var(--border)] px-1">
           {toolBtn("select", <IconMousePointer size={17} />, "選択(ドラッグで範囲選択、ダブルタップで配置/消去)")}
           {toolBtn("note", <IconPencil size={17} />, "ノート")}
           {toolBtn("hand", <IconHand size={17} />, "手(1本指で画面移動)")}
@@ -1615,14 +1670,14 @@ export function App() {
               aria-expanded={magnetList.open}
               aria-pressed={snapOn}
               {...magnetList.trigger}
-              className={`relative flex h-8 w-8 shrink-0 touch-none items-center justify-center rounded-lg text-[15px] ${
+              className={`relative flex h-8 w-8 shrink-0 touch-none items-center justify-center rounded-lg text-[0.9375rem] ${
                 snapOn ? "bg-[#5eead4] font-bold text-black" : "bg-[var(--surface2)] text-[var(--text)]"
               }`}
             >
               <IconMagnet size={17} />
               {snapOn && <span className="absolute bottom-0.5 h-1 w-1 rounded-full bg-current" />}
             </button>
-            <span aria-hidden="true" className="max-w-14 truncate font-mono text-[10px] text-[var(--dim)]">
+            <span aria-hidden="true" className="max-w-14 truncate font-mono text-[0.625rem] text-[var(--dim)]">
               {SNAP_ITEMS[snapIdx]?.label ?? "(none)"}
             </span>
           </span>
@@ -1652,7 +1707,7 @@ export function App() {
 
           {selectedIds.length > 0 && (
             <span className="flex shrink-0 items-center gap-1" role="group" aria-label="選択中のノート操作">
-              <span className="px-1 text-[11px] text-[var(--dim)]">{selectedIds.length}件</span>
+              <span className="px-1 text-[0.6875rem] text-[var(--dim)]">{selectedIds.length}件</span>
               {iconBtn("選択ノートをコピー", <IconCopy size={16} />, () => copyNotes(selectedIds))}
               {iconBtn("選択ノートを切り取り", <IconScissors size={16} />, () => { copyNotes(selectedIds); deleteSelected(); })}
               {iconBtn("選択ノートを複製", <IconCopyPlus size={16} />, duplicateSelected)}
@@ -1917,7 +1972,7 @@ export function App() {
               {Array.from({ length: TOTAL_BARS }, (_, b) => (
                 <span
                   key={b}
-                  className="absolute top-0 border-l border-[var(--border)] pl-1 font-mono text-[11px] text-[var(--dim)]"
+                  className="absolute top-0 border-l border-[var(--border)] pl-1 font-mono text-[0.6875rem] text-[var(--dim)]"
                   style={{ left: b * BEATS_PER_BAR * STEPS_PER_BEAT * cellW, height: RULER_H, lineHeight: `${RULER_H}px` }}
                 >
                   {b + 1}
@@ -2310,7 +2365,7 @@ export function App() {
           className="relative z-40 shrink-0 border-t border-[#ffb454]/40 bg-[#1d1a12] px-1 pt-1 pb-safe shadow-2xl"
         >
           <div className="flex h-8 min-w-0 items-center gap-px">
-            <span className="shrink-0 font-mono text-[10px] font-bold text-[#ffb454]">
+            <span className="shrink-0 font-mono text-[0.625rem] font-bold text-[#ffb454]">
               {noteName(selectedNote.midi)}
             </span>
             {centEditingId === selectedNote.id ? (
@@ -2330,23 +2385,23 @@ export function App() {
                   if (e.key === "Escape") { centCancelRef.current = true; e.stopPropagation(); e.currentTarget.blur(); }
                 }}
                 onFocus={(e) => e.target.select()}
-                className="w-10 min-w-0 shrink-0 rounded-md bg-[var(--surface2)] px-0.5 py-0.5 text-center font-mono text-[10px] text-[var(--text)]"
+                className="w-10 min-w-0 shrink-0 rounded-md bg-[var(--surface2)] px-0.5 py-0.5 text-center font-mono text-[0.625rem] text-[var(--text)]"
               />
             ) : (
               <button
                 type="button"
                 aria-label={`セント ${selectedNote.cents > 0 ? `+${selectedNote.cents}` : selectedNote.cents}¢(タップでその場で編集)`}
                 onClick={() => { centCancelRef.current = false; setCentDraft(String(selectedNote.cents)); setCentEditingId(selectedNote.id); }}
-                className="shrink-0 rounded-md px-0.5 py-0.5 font-mono text-[10px] font-bold text-[#ffb454] underline decoration-dotted underline-offset-4"
+                className="shrink-0 rounded-md px-0.5 py-0.5 font-mono text-[0.625rem] font-bold text-[#ffb454] underline decoration-dotted underline-offset-4"
               >
                 {selectedNote.cents > 0 ? `+${selectedNote.cents}` : selectedNote.cents}¢
               </button>
             )}
-            <span className="shrink-0 font-mono text-[10px] text-[var(--dim)]" aria-label={`周波数 ${freqOf(selectedNote.midi, selectedNote.cents).toFixed(1)}ヘルツ`}>
+            <span className="shrink-0 font-mono text-[0.625rem] text-[var(--dim)]" aria-label={`周波数 ${freqOf(selectedNote.midi, selectedNote.cents).toFixed(1)}ヘルツ`}>
               {Math.round(freqOf(selectedNote.midi, selectedNote.cents))}Hz
             </span>
             {selectedIds.length > 1 && (
-              <span className="hidden shrink-0 text-[10px] text-[var(--dim)] min-[420px]:inline">{selectedIds.length}件</span>
+              <span className="hidden shrink-0 text-[0.625rem] text-[var(--dim)] min-[420px]:inline">{selectedIds.length}件</span>
             )}
             <span className="ml-auto flex shrink-0 items-center gap-px" role="group" aria-label={`選択ノート${selectedIds.length}件の移調と移動`}>
               <button type="button" aria-label="選択ノートを1オクターブ下げる" {...tipProps("tr-12", "移調: 1オクターブ下げる")} onClick={() => { if (tipClickGuard("tr-12")) return; transposeSelected(-12); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronsDown size={15} /></button>
@@ -2526,7 +2581,7 @@ export function App() {
           aria-label="クオンタイズ一覧(FL Studio表記)"
           onKeyDown={(e) => magnetList.keys(e, 1)}
           className="fixed z-[65] w-44 rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-1 shadow-2xl"
-          style={{ left: magnetAnchor.left, top: magnetAnchor.top }}
+          style={{ left: `min(${magnetAnchor.left}px, calc(100vw - 11rem - 4px))`, top: magnetAnchor.top }}
         >
           {SNAP_ITEMS.map((it, i) => {
             const isHi = magnetList.highlight === i;
@@ -2540,7 +2595,7 @@ export function App() {
                 tabIndex={magnetList.clickable ? 0 : -1}
                 aria-selected={isCur}
                 onClick={() => magnetList.choose(i)}
-                className={`flex h-9 w-full items-center justify-between rounded-lg px-2.5 font-mono text-[13px] text-[var(--text)] ${
+                className={`flex h-9 w-full items-center justify-between rounded-lg px-2.5 font-mono text-[0.8125rem] text-[var(--text)] ${
                   isHi
                     ? "bg-[#5eead4] font-bold text-black"
                     : isCur
@@ -2611,6 +2666,7 @@ export function App() {
             <ul className="mt-1 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--text)]">
               <li>2本指ピンチで拡大・縮小できます。ピンチの初めに溜まった動きの横成分と縦成分の比でモードが決まり、そのピンチの間は固定されます: 横が縦の約2倍以上なら横だけ、縦が横の約2倍以上なら縦だけ、同程度(斜めピンチ)なら両軸ともそれぞれの変化率で拡縮します。単軸モードでは他方の縮尺は一切変わりません。判定が付くまではズームは始まりません。中点の移動はスクロール(パン)で、ピンチの中心にある拍・音高は指の下に留まります。ページ全体が拡大されることもありません。</li>
               <li>2本指ドラッグ(間隔ほぼ一定)でロールを縦横にスクロールできます(上下も含みます)。</li>
+              <li>上部の通常ツールボタンを左右にドラッグしても、ロールを横に移動できます。タップや長押し説明とは区別され、磁石の押しっぱなし選択は従来通りです。ツールバー自体を横に送るときはラベルや余白をドラッグします。</li>
               <li>手ツールを選ぶと1本指ドラッグでも画面移動できます。選択ツール(マウスポインタ)はドラッグで即範囲選択です。</li>
               <li>鍵盤の上を上下にドラッグしても音域を移動できます(ドラッグ中は鍵の音は鳴りません。鳴るのはタップ/長押しの時だけです)。鍵盤の上での2本指ピンチもグリッドと同じ3モード判定です(縦ピンチなら行の高さ、斜めなら両軸)。マウスホイールでも縦スクロール、Shift+ホイールで横スクロール。</li>
               <li>ノートの配置・移動中に画面の端へ寄せると自動でスクロールし、低音・高音の端まで置けます。</li>
@@ -2631,7 +2687,7 @@ export function App() {
               <li>ノートを選ぶと画面下に薄いバー(2行だけ)が出ます(±100¢、+50¢ = 四分音)。上の段のセント表示自体が編集欄で、タップするとその場で数値を書き換えられます。周波数は音高の横に小さく表示され、移調・移動・削除も上の段の矢印/ゴミ箱アイコンです。</li>
               <li>下の段の「¢」ボタンは押しっぱなしにすると上にプリセットが2列×5行のグリッドで出ます(左列が+側、右列が0と−側)。そのまま指を滑らせて値に合わせ、離すと確定します(途中でグリッドの外へ出して離せば変更されません)。閉じても選択は残り、右下の「¢ セント調整」から再び開けます。</li>
               <li>プリセットごとに薄い色が付いていて(−側は青寄り、+側は黄〜橙寄り、0は通常の緑)、そのプリセットを付けたノートも同じ色になります。数値を直接入力した場合は一番近いプリセットの色になります。</li>
-              <li>複数選択中はセントが全件に適用されます。</li>
+              <li>複数選択中はセントが全件に適用されます。確定したセントは次に配置する音符にも引き継がれ、別の値を確定するまで保持されます。ノートツールの色と長押し説明は現在の入力セントを示します。既存ノートを選ぶだけでは入力セントは変わりません。</li>
             </ul>
 
             <h3 className="mt-4 text-sm font-bold text-[#ff7eb6]">メモ</h3>
