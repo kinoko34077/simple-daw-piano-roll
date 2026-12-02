@@ -82,9 +82,10 @@ input[type="range"] { accent-color: #b6f09c; }
 
 html, body, #root { margin: 0; width: 100%; height: 100%; overflow: hidden; }
 
-/* Button drags pan the roll, while toolbar labels/gaps retain native overflow scrolling. */
-[data-roll-pan-toolbar] > button,
-[data-roll-pan-toolbar] > span > button { touch-action: none; }
+/* The entire tool row pans; the two scroll labels route to the toolbar itself.
+   Disabled buttons leave their area available to the row's pointer handler. */
+[data-roll-pan-toolbar] { touch-action: none; }
+[data-roll-pan-toolbar] button:disabled { pointer-events: none; }
 @media (min-width: 360px) {
   .app-root button svg { scale: 1.1; }
 }
