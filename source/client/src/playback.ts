@@ -2,6 +2,15 @@ import type { Project } from "./project";
 import { STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS } from "./timeline";
 
 export type Range = { start: number; end: number };
+
+// All loop-edge controls share the same one-step minimum and roll bounds.
+// Retain identity when clamping leaves the applied range unchanged.
+export function moveLoopEdge(range: Range, edge: keyof Range, step: number): Range {
+  const next = edge === "start"
+    ? Math.min(range.end - 1, Math.max(0, step))
+    : Math.min(TOTAL_STEPS, Math.max(range.start + 1, step));
+  return next === range[edge] ? range : { ...range, [edge]: next };
+}
 export type Plan = {
   notes: Project["notes"];
   loop: boolean;

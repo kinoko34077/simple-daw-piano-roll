@@ -7,6 +7,7 @@ import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, KEY_W, RULER_H, loadView, persist
 import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry, freqOf, noteExtent } from "./timeline";
 import { useTransport } from "./transport";
+import { moveLoopEdge, type Range } from "./playback";
 import { usePressList } from "./press-list";
 import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, prepareMove, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, noteAt, lastWhere, type Note } from "./edit";
 import {
@@ -225,7 +226,7 @@ export function App() {
   const [rowH, setRowH] = useState(initialView.rowH ?? 20);
   const [followPlay, setFollowPlay] = useState(initialView.followPlay ?? false);
   const [showLabels, setShowLabels] = useState(initialView.showLabels ?? true);
-  const [loopRange, setLoopRange] = useState<{ start: number; end: number } | null>(initialView.loopRange ?? null);
+  const [loopRange, setLoopRange] = useState<Range | null>(initialView.loopRange ?? null);
   const [scrubAudition, setScrubAudition] = useState(initialView.scrubAudition ?? true);
   const [bpmOpen, setBpmOpen] = useState(false);
   const [bpmDraft, setBpmDraft] = useState<string | null>(null);
@@ -285,7 +286,7 @@ export function App() {
   // Loop-range edge handles on the ruler: the ONLY way an edge moves is
   // by dragging its handle (or the menu steppers). The ruler drag itself
   // is seek/scrub only — it can never morph into a loop edit.
-  const loopHandleRef = useRef<{ edge: "start" | "end"; id: number; offset: number; before: { start: number; end: number } } | null>(null);
+  const loopHandleRef = useRef<{ edge: keyof Range; id: number; offset: number; before: Range } | null>(null);
   // Where the current single-finger press started; any long-press timer
   // is cancelled the moment the pointer moves past MOVE_THRESHOLD from
   // here, shared by every long-press judgement (notes, empty cells).
@@ -593,9 +594,19 @@ export function App() {
   // Loop ranges are created from an explicit control (the … menu), never
   // from a hidden gesture: one bar starting at the playhead's bar. The
   // edges are then adjusted with the ruler handles or menu steppers.
+  const replaceLoopRange = (next: Range | null) => setLoopRange(r =>
+    r?.start === next?.start && r?.end === next?.end ? r : next);
+  const nudgeLoopEdge = (edge: keyof Range, delta: number) =>
+    setLoopRange(r => r && moveLoopEdge(r, edge, r[edge] + delta));
+  const finishLoopDrag = (id: number, cancel: boolean) => {
+    const drag = loopHandleRef.current;
+    if (drag?.id !== id) return;
+    loopHandleRef.current = null;
+    if (cancel) replaceLoopRange(drag.before);
+  };
   const createLoopAtPlayhead = () => {
     const start = clamp(Math.floor(currentPosition() / STEPS_PER_BAR) * STEPS_PER_BAR, 0, TOTAL_STEPS - STEPS_PER_BAR);
-    setLoopRange({ start, end: start + STEPS_PER_BAR });
+    replaceLoopRange({ start, end: start + STEPS_PER_BAR });
     setLoop(true);
   };
 
@@ -1735,7 +1746,7 @@ export function App() {
                       <button
                         type="button"
                         aria-label="ループ開始を1ステップ前へ"
-                        onClick={() => setLoopRange((r) => (r ? { ...r, start: clamp(r.start - 1, 0, r.end - 1) } : r))}
+                        onClick={() => nudgeLoopEdge("start", -1)}
                         className="flex items-center justify-center rounded-md bg-[var(--surface2)] px-2.5 py-1.5"
                       >
                         <IconMinus size={14} />
@@ -1744,7 +1755,7 @@ export function App() {
                       <button
                         type="button"
                         aria-label="ループ開始を1ステップ後ろへ"
-                        onClick={() => setLoopRange((r) => (r ? { ...r, start: clamp(r.start + 1, 0, r.end - 1) } : r))}
+                        onClick={() => nudgeLoopEdge("start", 1)}
                         className="flex items-center justify-center rounded-md bg-[var(--surface2)] px-2.5 py-1.5"
                       >
                         <IconPlus size={14} />
@@ -1757,7 +1768,7 @@ export function App() {
                       <button
                         type="button"
                         aria-label="ループ終了を1ステップ前へ"
-                        onClick={() => setLoopRange((r) => (r ? { ...r, end: clamp(r.end - 1, r.start + 1, TOTAL_STEPS) } : r))}
+                        onClick={() => nudgeLoopEdge("end", -1)}
                         className="flex items-center justify-center rounded-md bg-[var(--surface2)] px-2.5 py-1.5"
                       >
                         <IconMinus size={14} />
@@ -1766,7 +1777,7 @@ export function App() {
                       <button
                         type="button"
                         aria-label="ループ終了を1ステップ後ろへ"
-                        onClick={() => setLoopRange((r) => (r ? { ...r, end: clamp(r.end + 1, r.start + 1, TOTAL_STEPS) } : r))}
+                        onClick={() => nudgeLoopEdge("end", 1)}
                         className="flex items-center justify-center rounded-md bg-[var(--surface2)] px-2.5 py-1.5"
                       >
                         <IconPlus size={14} />
@@ -1934,14 +1945,6 @@ export function App() {
                 (["start", "end"] as const).map((edge) => {
                   const val = edge === "start" ? loopRange.start : loopRange.end;
                   const x = val * cellW;
-                  const moveEdge = (step: number) =>
-                    setLoopRange((r) =>
-                      !r
-                        ? r
-                        : edge === "start"
-                          ? { start: clamp(step, 0, r.end - 1), end: r.end }
-                          : { start: r.start, end: clamp(step, r.start + 1, TOTAL_STEPS) },
-                    );
                   return (
                     <div
                       key={edge}
@@ -1963,23 +1966,24 @@ export function App() {
                         try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
                         const parent = (e.currentTarget as HTMLElement).parentElement;
                         if (!parent || loopHandleRef.current) return;
-                        loopHandleRef.current = { edge, id: e.pointerId, offset: e.clientX - parent.getBoundingClientRect().left - x, before: { ...loopRange } };
+                        loopHandleRef.current = { edge, id: e.pointerId, offset: e.clientX - parent.getBoundingClientRect().left - x, before: loopRange };
                       }}
                       onPointerMove={(e) => {
                         if (loopHandleRef.current?.edge !== edge || loopHandleRef.current.id !== e.pointerId) return;
                         const parent = (e.currentTarget as HTMLElement).parentElement;
                         if (!parent) return;
                         const rect = parent.getBoundingClientRect();
-                        moveEdge(clamp(Math.round((e.clientX - rect.left - loopHandleRef.current.offset) / cellW), 0, TOTAL_STEPS));
+                        const step = Math.round((e.clientX - rect.left - loopHandleRef.current.offset) / cellW);
+                        setLoopRange(r => r && moveLoopEdge(r, edge, step));
                       }}
-                      onPointerUp={(e) => { if (loopHandleRef.current?.id === e.pointerId) loopHandleRef.current = null; }}
-                      onPointerCancel={(e) => { const drag = loopHandleRef.current; if (drag?.id === e.pointerId) { loopHandleRef.current = null; setLoopRange(drag.before); } }}
-                      onLostPointerCapture={(e) => { const drag = loopHandleRef.current; if (drag?.id === e.pointerId) { loopHandleRef.current = null; setLoopRange(drag.before); } }}
+                      onPointerUp={(e) => finishLoopDrag(e.pointerId, false)}
+                      onPointerCancel={(e) => finishLoopDrag(e.pointerId, true)}
+                      onLostPointerCapture={(e) => finishLoopDrag(e.pointerId, true)}
                       onKeyDown={(e) => {
                         const d = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
                         if (!d) return;
                         e.preventDefault();
-                        moveEdge(val + d);
+                        nudgeLoopEdge(edge, d);
                       }}
                     >
                       <span
