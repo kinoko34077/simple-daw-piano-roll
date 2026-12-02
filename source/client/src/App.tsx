@@ -185,7 +185,7 @@ export function App() {
   const centBtnRef = useRef<HTMLButtonElement | null>(null);
   const centSuppressClickRef = useRef(0);
   const centPopRef = useRef<HTMLDivElement | null>(null);
-  const centGestureRef = useRef(false);
+  const centGestureRef = useRef<number | null>(null);
   // Magnet (quantize) press-and-drag list: same interaction pattern as
   // the cents preset list, anchored at the magnet button. The list is
   // position:fixed (anchor captured when it opens) so the toolbar's
@@ -197,7 +197,7 @@ export function App() {
   const magnetHiRef = useRef<number | null>(null);
   const magnetBtnRef = useRef<HTMLButtonElement | null>(null);
   const magnetPopRef = useRef<HTMLDivElement | null>(null);
-  const magnetGestureRef = useRef(false);
+  const magnetGestureRef = useRef<number | null>(null);
   const magnetSuppressClickRef = useRef(0);
   // Metronome on/off (persisted with the view state).
   const [metroOn, setMetroOn] = useState(initialView.metro ?? false);
@@ -257,15 +257,13 @@ export function App() {
   const dragSnapshotRef = useRef<{ selectedIds: string[]; primaryId: string | null; selectedTextId: string | null } | null>(null);
   // Pointers that took part in a pan (or extra fingers): their original
   // drag was cancelled, so they stay inert until they lift.
-  const deadPointersRef = useRef(new Set<number>());
+  const pinchPairRef = useRef<[number, number] | null>(null);
+  const suppressRollRef = useRef(false);
   const longPressRef = useRef<number | null>(null);
   const pressTokenRef = useRef(0);
-  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
-  // Select-tool double-tap tracking, kept separate from the note
-  // tool's (its double-tap opens the note menu): with the select tool,
-  // a double-tap on empty space places a note and a double-tap on a
-  // note deletes it.
-  const selTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  type Tap = { tool: "note" | "select"; x: number; y: number; noteId: string | null };
+  const tapCandidateRef = useRef<Tap | null>(null);
+  const completedTapRef = useRef<(Tap & { time: number }) | null>(null);
   const clipboardRef = useRef<Omit<Note, "id">[] | null>(null);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const autoScrollRef = useRef<number | null>(null);
@@ -276,10 +274,7 @@ export function App() {
   // pinch/pan state machine as the grid (pinchRef / panRef), so a pinch
   // on the keys zooms row height with the pitch under the midpoint
   // anchored, sharing the one rowH state with the grid.
-  const keyPointersRef = useRef(new Map<number, { x: number; y: number }>());
   const keyDragRef = useRef<{ y: number; st: number; scrolling: boolean } | null>(null);
-  // Fingers left over from a finished key pinch stay inert until lifted.
-  const keyDeadRef = useRef(new Set<number>());
   const scrollSaveTimerRef = useRef<number | null>(null);
 
 
@@ -749,7 +744,8 @@ export function App() {
   const centPressStart = (e: ReactPointerEvent<HTMLButtonElement>) => {
     const n = selectedNote;
     if (!n) return;
-    centGestureRef.current = true;
+    if (centGestureRef.current !== null || (e.pointerType === "mouse" && e.button !== 0)) return;
+    centGestureRef.current = e.pointerId;
     setCentPopClick(false);
     setCentPopOpen(true);
     updateCentHi(centAtPoint(e.clientX, e.clientY));
@@ -757,7 +753,7 @@ export function App() {
     startPreview(n.midi, n.cents);
   };
   const centPressMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (!centGestureRef.current) return;
+    if (centGestureRef.current !== e.pointerId) return;
     const n = selectedNote;
     const v = centAtPoint(e.clientX, e.clientY);
     if (v !== centHiRef.current) {
@@ -766,14 +762,14 @@ export function App() {
       if (n && v !== null) updatePreview(n.midi, v);
     }
   };
-  const centPressEnd = () => {
-    if (!centGestureRef.current) return;
-    centGestureRef.current = false;
+  const centPressEnd = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (centGestureRef.current !== e.pointerId) return;
+    centGestureRef.current = null;
     // The click event that follows this pointerup belongs to the
     // gesture; the button's onClick must ignore it (it only serves
     // keyboard / no-pointer activation).
     centSuppressClickRef.current = Date.now();
-    const v = centHiRef.current;
+    const v = e.type === "pointerup" ? centAtPoint(e.clientX, e.clientY) : null;
     updateCentHi(null);
     setCentPopOpen(false);
     stopPreview();
@@ -887,22 +883,23 @@ export function App() {
     setMagnetPopOpen(true);
   };
   const magnetPressStart = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    magnetGestureRef.current = true;
+    if (magnetGestureRef.current !== null || (e.pointerType === "mouse" && e.button !== 0)) return;
+    magnetGestureRef.current = e.pointerId;
     setMagnetPopClick(false);
     openMagnetList();
     updateMagnetHi(magnetAtPoint(e.clientX, e.clientY));
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* noop */ }
   };
   const magnetPressMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (!magnetGestureRef.current) return;
+    if (magnetGestureRef.current !== e.pointerId) return;
     const v = magnetAtPoint(e.clientX, e.clientY);
     if (v !== magnetHiRef.current) updateMagnetHi(v);
   };
-  const magnetPressEnd = () => {
-    if (!magnetGestureRef.current) return;
-    magnetGestureRef.current = false;
+  const magnetPressEnd = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (magnetGestureRef.current !== e.pointerId) return;
+    magnetGestureRef.current = null;
     magnetSuppressClickRef.current = Date.now();
-    const v = magnetHiRef.current;
+    const v = e.type === "pointerup" ? magnetAtPoint(e.clientX, e.clientY) : null;
     updateMagnetHi(null);
     setMagnetPopOpen(false);
     // No highlight (plain tap, or released outside the list) keeps the
@@ -1056,6 +1053,8 @@ export function App() {
   };
   const beginSelect = (x0: number, y0: number) => {
     stopPreview();
+    tapCandidateRef.current = null;
+    completedTapRef.current = null;
     dragRef.current = { kind: "select", x0, y0 };
     setSelRect({ x0, y0, x1: x0, y1: y0 });
   };
@@ -1092,6 +1091,9 @@ export function App() {
       setSelectedTextId(snap.selectedTextId);
     }
     dragSnapshotRef.current = null;
+    tapCandidateRef.current = null;
+    completedTapRef.current = null;
+    pressStartRef.current = null;
     dragRef.current = null;
     strokeRef.current = null;
     setCurrentStroke(null);
@@ -1197,13 +1199,14 @@ export function App() {
   // can mistake a parallel pan for a pinch. Classify the latest pair once
   // per animation frame; discard callbacks from a finished gesture.
   const gestureFrameRef = useRef<number | null>(null);
-  const queuePinchMove = (points: Map<number, { x: number; y: number }>) => {
+  const queuePinchMove = () => {
     if (gestureFrameRef.current !== null) return;
     const gesture = pinchRef.current;
     gestureFrameRef.current = requestAnimationFrame(() => {
       gestureFrameRef.current = null;
-      if (!gesture || gesture !== pinchRef.current || points.size < 2) return;
-      const [a, b] = [...points.values()];
+      const pair = pinchPairRef.current;
+      if (!gesture || gesture !== pinchRef.current || !pair) return;
+      const a = pointersRef.current.get(pair[0]), b = pointersRef.current.get(pair[1]);
       if (a && b) applyPinchMove(a, b);
     });
   };
@@ -1211,42 +1214,69 @@ export function App() {
     if (gestureFrameRef.current !== null) cancelAnimationFrame(gestureFrameRef.current);
   }, []);
 
+  // One pointer lifetime for the complete roll, including keys and memo overlays.
+  const registerRollPointer = (e: React.PointerEvent, capture: HTMLElement): boolean => {
+    if (e.pointerType === "mouse" && e.button !== 0) return false;
+    const points = pointersRef.current;
+    if (points.has(e.pointerId)) return false;
+    points.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { capture.setPointerCapture(e.pointerId); } catch { /* window fallback */ }
+    if (suppressRollRef.current) return false;
+    if (points.size === 1) return true;
+    if (points.size === 2) {
+      const ids = [...points.keys()];
+      const a = ids[0], b = ids[1];
+      if (a === undefined || b === undefined) return false;
+      cancelDragForPan();
+      keyDragRef.current = null;
+      pinchPairRef.current = [a, b];
+      beginPinch(points.get(a)!, points.get(b)!);
+    }
+    return false;
+  };
+  const trackRollPointer = (e: React.PointerEvent): boolean => {
+    const point = pointersRef.current.get(e.pointerId);
+    if (!point) return false;
+    point.x = e.clientX;
+    point.y = e.clientY;
+    if (pinchPairRef.current) {
+      if (pinchPairRef.current.includes(e.pointerId)) queuePinchMove();
+      return false;
+    }
+    return !suppressRollRef.current && pointersRef.current.size === 1;
+  };
+  const endRollPointer = (id: number): boolean => {
+    const points = pointersRef.current;
+    if (!points.has(id)) return false;
+    const pair = pinchPairRef.current;
+    const single = !pair && !suppressRollRef.current && points.size === 1;
+    points.delete(id);
+    if (pair?.includes(id)) {
+      pinchPairRef.current = null;
+      panRef.current = null;
+      pinchRef.current = null;
+      suppressRollRef.current = points.size > 0;
+    }
+    if (!points.size) {
+      suppressRollRef.current = false;
+      pressStartRef.current = null;
+    }
+    return single;
+  };
+
   // ---------- grid pointer handlers ----------
   const onGridDown = (e: React.PointerEvent) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (!registerRollPointer(e, e.currentTarget as HTMLElement)) return;
     if (editingTextId) setEditingTextId(null);
     setNoteMenuId(null);
     lastPointerRef.current = { x: e.clientX, y: e.clientY };
 
-    // Track pointers for the two-finger pan gesture. With exactly one
-    // active pointer this falls straight through to the tool logic below
-    // — a lone finger can never be mistaken for a pan.
-    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointersRef.current.size === 1) {
-      panRef.current = null;
-      deadPointersRef.current.delete(e.pointerId);
-    } else if (pointersRef.current.size === 2) {
-      // second finger down: cancel any in-progress drag (reverting its
-      // partial edit) and start a pinch/pan gesture from here on
-      const pts = [...pointersRef.current.values()];
-      const a = pts[0] ?? { x: 0, y: 0 };
-      const b = pts[1] ?? a;
-      cancelDragForPan();
-      beginPinch(a, b);
-      try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
-      return;
-    } else {
-      // third or later finger: ignore it entirely
-      deadPointersRef.current.add(e.pointerId);
-      return;
-    }
-    if (deadPointersRef.current.has(e.pointerId)) return;
-
     const pos = posFromClient(e.clientX, e.clientY);
     if (!pos) return;
-    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
     pressTokenRef.current += 1;
     pressStartRef.current = { x: e.clientX, y: e.clientY };
+    tapCandidateRef.current = null;
+    if (tool !== "note" && tool !== "select") completedTapRef.current = null;
 
     if (tool === "hand") {
       // explicit one-finger pan mode (alternative to two-finger pan)
@@ -1260,39 +1290,17 @@ export function App() {
       return;
     }
     if (tool === "select") {
-      // Select-tool double-tap: on empty space it PLACES a note, on an
-      // existing note it DELETES that note. The first tap of the pair
-      // behaves exactly like a normal single tap (select / deselect,
-      // no added delay); when the second tap lands, its effect simply
-      // supersedes the first tap's selection — nothing is left in a
-      // half state either way.
-      const hit = [...project.notes].reverse().find(
+      const hit = [...projectRef.current.notes].reverse().find(
         (n) => pos.midi === n.midi && pos.stepFloat >= n.start && pos.stepFloat < n.start + n.duration,
       );
-      const now = performance.now();
-      const lastSel = selTapRef.current;
-      if (
-        lastSel &&
-        now - lastSel.time < 350 &&
-        Math.hypot(pos.x - lastSel.x, pos.y - lastSel.y) < 28
-      ) {
-        selTapRef.current = null;
-        dragRef.current = null;
-        if (hit) {
-          deleteNote(hit.id);
-        } else {
-          createNoteAt(pos.midi, pos.stepFloat);
-        }
-        return;
-      }
-      selTapRef.current = { time: now, x: pos.x, y: pos.y };
+      tapCandidateRef.current = { tool, x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
       // drag immediately draws the range-selection rectangle
       dragRef.current = { kind: "select", x0: pos.x, y0: pos.y };
       setSelRect({ x0: pos.x, y0: pos.y, x1: pos.x, y1: pos.y });
       return;
     }
     if (tool === "pen") {
-      const s: Stroke = { id: uid(), color: memoColor, width: 2.2, points: [{ x: Math.max(0, pos.beats), y: pos.pitchFloat }] };
+      const s: Stroke = { id: uid(), color: memoColor, width: 2.2, points: [{ x: clamp(pos.beats, 0, TOTAL_BARS * BEATS_PER_BAR), y: clamp(pos.pitchFloat, BOTTOM_MIDI, TOP_MIDI + 1) }] };
       strokeRef.current = s;
       setCurrentStroke(s);
       dragRef.current = { kind: "pen" };
@@ -1306,7 +1314,7 @@ export function App() {
     }
     if (tool === "text") {
       takeDragSnapshot();
-      const t: TextMemo = { id: uid(), x: Math.max(0, pos.beats), y: pos.pitchFloat, text: "", color: memoColor, size: 14 };
+      const t: TextMemo = { id: uid(), x: clamp(pos.beats, 0, TOTAL_BARS * BEATS_PER_BAR), y: clamp(pos.pitchFloat, BOTTOM_MIDI, TOP_MIDI + 1), text: "", color: memoColor, size: 14 };
       setProject((p) => ({ ...p, texts: [...p.texts, t] }));
       setSelectedTextId(t.id);
       setSelectedIds([]);
@@ -1318,24 +1326,7 @@ export function App() {
       (n) => pos.midi === n.midi && pos.stepFloat >= n.start && pos.stepFloat < n.start + n.duration,
     );
 
-    // double-tap on a note opens its menu
-    const now = performance.now();
-    const lastTap = lastTapRef.current;
-    if (
-      hit &&
-      lastTap &&
-      now - lastTap.time < 350 &&
-      Math.hypot(pos.x - lastTap.x, pos.y - lastTap.y) < 28
-    ) {
-      lastTapRef.current = null;
-      setSelectedIds([hit.id]);
-      setPrimaryId(hit.id);
-      setSelectedTextId(null);
-      setNoteMenuId(hit.id);
-      dragRef.current = null;
-      return;
-    }
-    lastTapRef.current = { time: now, x: pos.x, y: pos.y };
+    tapCandidateRef.current = { tool: "note", x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
 
     if (hit) {
       if (!selectedIds.includes(hit.id)) setSelectedIds([hit.id]);
@@ -1400,10 +1391,11 @@ export function App() {
     if (drag.kind === "pen" && strokeRef.current) {
       // A stroke lives in the grid only: dragging across the piano-key
       // column clamps to the grid origin instead of drawing over it.
-      const bx = Math.max(0, pos.beats);
+      const bx = clamp(pos.beats, 0, TOTAL_BARS * BEATS_PER_BAR);
+      const by = clamp(pos.pitchFloat, BOTTOM_MIDI, TOP_MIDI + 1);
       const last = strokeRef.current.points[strokeRef.current.points.length - 1];
-      if (last && Math.hypot(bx - last.x, pos.pitchFloat - last.y) < 0.03) return;
-      const s = { ...strokeRef.current, points: [...strokeRef.current.points, { x: bx, y: pos.pitchFloat }] };
+      if (last && Math.hypot(bx - last.x, by - last.y) < 0.03) return;
+      const s = { ...strokeRef.current, points: [...strokeRef.current.points, { x: bx, y: by }] };
       strokeRef.current = s;
       setCurrentStroke(s);
       return;
@@ -1477,7 +1469,7 @@ export function App() {
       setProject((p) => ({
         ...p,
         texts: p.texts.map((t) =>
-          t.id === drag.id ? { ...t, x: Math.max(0, pos.beats - drag.offX), y: pos.pitchFloat - drag.offY } : t,
+          t.id === drag.id ? { ...t, x: clamp(pos.beats - drag.offX, 0, TOTAL_BARS * BEATS_PER_BAR), y: clamp(pos.pitchFloat - drag.offY, BOTTOM_MIDI, TOP_MIDI + 1) } : t,
         ),
       }));
     }
@@ -1488,13 +1480,15 @@ export function App() {
   // visible roll, keep scrolling that way (faster the closer to the edge,
   // like a typical DAW) and re-apply the drag so the note / selection /
   // stroke follows into the newly revealed area.
+  const applyDragRef = useRef(applyDrag);
+  applyDragRef.current = applyDrag;
   const edgeSpeed = (over: number) =>
     Math.min(18, 2 + Math.round((clamp(over, 0, EDGE_PX) / EDGE_PX) * 16));
 
   const startAutoScroll = () => {
     if (autoScrollRef.current !== null) return;
     const tick = () => {
-      autoScrollRef.current = requestAnimationFrame(tick);
+      autoScrollRef.current = null;
       const sc = scrollRef.current;
       const lp = lastPointerRef.current;
       if (!sc || !lp || !dragRef.current || panRef.current) return;
@@ -1508,9 +1502,12 @@ export function App() {
       if (lp.x < leftEdge + EDGE_PX) dx = -edgeSpeed(leftEdge + EDGE_PX - lp.x);
       else if (lp.x > r.right - EDGE_PX) dx = edgeSpeed(lp.x - (r.right - EDGE_PX));
       if (dx === 0 && dy === 0) return;
+      const x = sc.scrollLeft, y = sc.scrollTop;
       sc.scrollLeft += dx;
       sc.scrollTop += dy;
-      applyDrag(lp.x, lp.y);
+      if (x === sc.scrollLeft && y === sc.scrollTop) return;
+      applyDragRef.current(lp.x, lp.y);
+      autoScrollRef.current = requestAnimationFrame(tick);
     };
     autoScrollRef.current = requestAnimationFrame(tick);
   };
@@ -1523,59 +1520,59 @@ export function App() {
   };
 
   const onGridMove = (e: React.PointerEvent) => {
+    if (!trackRollPointer(e)) return;
     lastPointerRef.current = { x: e.clientX, y: e.clientY };
-    // Shared long-press rule: a long press only counts while the pointer
-    // stays (nearly) still. Moving past the threshold from the press
-    // point cancels every pending long-press immediately, so a drag in
-    // progress can never be reinterpreted as a long-press gesture.
     const ps = pressStartRef.current;
     if (ps && Math.hypot(e.clientX - ps.x, e.clientY - ps.y) > MOVE_THRESHOLD) {
       clearLongPress();
-    }
-    const tracked = pointersRef.current.get(e.pointerId);
-    if (tracked) {
-      tracked.x = e.clientX;
-      tracked.y = e.clientY;
-    }
-    // two-finger gesture: pinch-zoom (single locked axis) or pan,
-    // decided once and locked for the rest of the gesture
-    if (panRef.current && pointersRef.current.size >= 2 && scrollRef.current) {
-      queuePinchMove(pointersRef.current);
+      tapCandidateRef.current = null;
+      completedTapRef.current = null;
+    } else if (tapCandidateRef.current) {
+      // Keep tap candidates free of accidental resize or move from jitter.
       return;
     }
-    if (deadPointersRef.current.has(e.pointerId)) return;
     if (dragRef.current && dragRef.current.kind !== "handpan") startAutoScroll();
     applyDrag(e.clientX, e.clientY);
   };
 
   const onGridUp = (e: React.PointerEvent) => {
-    const wasPanning = panRef.current !== null;
-    pointersRef.current.delete(e.pointerId);
-    if (pointersRef.current.size === 0) pressStartRef.current = null;
+    if (!endRollPointer(e.pointerId)) return;
     stopAutoScroll();
     setDragTip(null);
-    if (wasPanning) {
-      if (pointersRef.current.size < 2) {
-        panRef.current = null;
-        pinchRef.current = null;
+    if (e.type !== "pointerup") { cancelDragForPan(); return; }
+    const tap = tapCandidateRef.current;
+    tapCandidateRef.current = null;
+    if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= MOVE_THRESHOLD) {
+      const previous = completedTapRef.current;
+      const pos = posFromClient(e.clientX, e.clientY);
+      const now = performance.now();
+      const double = previous && previous.tool === tap.tool &&
+        previous.noteId === tap.noteId && now - previous.time < 350 &&
+        Math.hypot(tap.x - previous.x, tap.y - previous.y) < 28;
+      if (pos && tap.tool === "select") {
+        if (double) {
+          if (tap.noteId) deleteNote(tap.noteId);
+          else createNoteAt(pos.midi, pos.stepFloat);
+        } else {
+          setSelectedIds(tap.noteId ? [tap.noteId] : []);
+          setPrimaryId(tap.noteId);
+          setSelectedTextId(null);
+        }
+        completedTapRef.current = double ? null : { ...tap, time: now };
+        setSelRect(null);
+        dragRef.current = null;
+      } else if (pos && tap.tool === "note") {
+        let noteId = tap.noteId;
+        if (dragRef.current?.kind === "pending") {
+          noteId = createNoteAt(pos.midi, pos.stepFloat).id;
+          dragRef.current = null;
+        }
+        if (double && noteId) setNoteMenuId(noteId);
+        completedTapRef.current = double ? null : { ...tap, noteId, time: now };
       }
-      // Fingers still down took part in the pan and their original drags
-      // were cancelled: keep them inert until they lift, so a leftover
-      // finger can never place or move a note on release. Normal mode
-      // resumes once every pointer is up.
-      for (const id of pointersRef.current.keys()) deadPointersRef.current.add(id);
-      dragRef.current = null;
-      dragSnapshotRef.current = null;
-      return;
+    } else {
+      completedTapRef.current = null;
     }
-    if (deadPointersRef.current.has(e.pointerId)) {
-      deadPointersRef.current.delete(e.pointerId);
-      if (pointersRef.current.size === 0) deadPointersRef.current.clear();
-      dragRef.current = null;
-      dragSnapshotRef.current = null;
-      return;
-    }
-    if (e.type === "pointercancel") { cancelDragForPan(); return; }
     clearLongPress();
     const drag = dragRef.current;
     if (drag?.kind === "pen" && strokeRef.current) {
@@ -1599,27 +1596,35 @@ export function App() {
     stopPreview();
   };
 
-  // Safety net: if a pointerup/pointercancel is ever missed by the grid
-  // (capture lost, gesture taken over by the OS), prune the tracked
-  // pointer at window level anyway. A stale entry would make the next
-  // single-finger tap look like a "second finger" and swallow it as a
-  // pan — this guarantees the pointer map can never stay stuck.
+  // A release outside the captured surface, lost capture or window blur
+  // must abandon an unfinished edit and stop any held audition.
+  const abandonRollRef = useRef((id?: number) => {});
+  abandonRollRef.current = (id?: number) => {
+    if (id !== undefined && !pointersRef.current.has(id)) return;
+    if (id === undefined) {
+      pointersRef.current.clear();
+      pinchPairRef.current = null;
+      pinchRef.current = null;
+      panRef.current = null;
+      suppressRollRef.current = false;
+    } else {
+      endRollPointer(id);
+    }
+    cancelDragForPan();
+    keyDragRef.current = null;
+  };
   useEffect(() => {
-    const prune = (e: PointerEvent) => {
-      pointersRef.current.delete(e.pointerId);
-      if (pointersRef.current.size < 2) {
-        panRef.current = null;
-        pinchRef.current = null;
-      }
-      keyPointersRef.current.delete(e.pointerId);
-      keyDeadRef.current.delete(e.pointerId);
-      if (keyPointersRef.current.size === 0) keyDragRef.current = null;
-    };
+    const prune = (e: PointerEvent) => abandonRollRef.current(e.pointerId);
+    const blur = () => abandonRollRef.current();
     window.addEventListener("pointerup", prune);
     window.addEventListener("pointercancel", prune);
+    window.addEventListener("lostpointercapture", prune);
+    window.addEventListener("blur", blur);
     return () => {
       window.removeEventListener("pointerup", prune);
       window.removeEventListener("pointercancel", prune);
+      window.removeEventListener("lostpointercapture", prune);
+      window.removeEventListener("blur", blur);
     };
   }, []);
 
@@ -1809,23 +1814,10 @@ export function App() {
   const strokeToPoints = (s: Stroke) =>
     s.points.map((pt) => `${Math.max(0, pt.x * STEPS_PER_BEAT * cellW)},${(TOP_MIDI + 1 - pt.y) * rowH}`).join(" ");
 
-  // Ends one piano-key pointer. Lifting out of a two-finger key gesture
-  // clears the shared pinch/pan state and leaves any remaining finger
-  // inert until it lifts; lifting the last finger ends the audition.
   const endKeyPointer = (pointerId: number) => {
-    const wasGesture = keyPointersRef.current.size >= 2;
-    keyPointersRef.current.delete(pointerId);
-    keyDeadRef.current.delete(pointerId);
-    if (wasGesture) {
-      pinchRef.current = null;
-      panRef.current = null;
-      keyDragRef.current = null;
-      for (const id of keyPointersRef.current.keys()) keyDeadRef.current.add(id);
-    }
-    if (keyPointersRef.current.size === 0) {
-      keyDragRef.current = null;
-      stopPreview();
-    }
+    if (!endRollPointer(pointerId)) return;
+    keyDragRef.current = null;
+    stopPreview();
   };
 
   const menuNote = noteMenuId ? project.notes.find((n) => n.id === noteMenuId) ?? null : null;
@@ -2011,6 +2003,7 @@ export function App() {
               onPointerMove={magnetPressMove}
               onPointerUp={magnetPressEnd}
               onPointerCancel={magnetPressEnd}
+              onLostPointerCapture={magnetPressEnd}
               onClick={magnetClick}
               className={`relative flex h-8 w-8 shrink-0 touch-none items-center justify-center rounded-lg text-[15px] ${
                 snapOn ? "bg-[#5eead4] font-bold text-black" : "bg-[var(--surface2)] text-[var(--text)]"
@@ -2409,22 +2402,9 @@ export function App() {
               className="sticky left-0 z-10 shrink-0 touch-none bg-[#0b0e13]"
               style={{ width: KEY_W }}
               onPointerDown={(e) => {
-                if (e.pointerType === "mouse" && e.button !== 0) return;
                 const el = e.currentTarget as HTMLElement;
-                try { el.setPointerCapture(e.pointerId); } catch { /* noop */ }
-                keyPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-                if (keyPointersRef.current.size === 2) {
-                  // second finger on the keys: cut any audition and hand
-                  // over to the shared pinch/pan gesture
-                  stopPreview();
-                  keyDragRef.current = null;
-                  const pts = [...keyPointersRef.current.values()];
-                  const a = pts[0] ?? { x: 0, y: 0 };
-                  const b = pts[1] ?? a;
-                  beginPinch(a, b);
-                  return;
-                }
-                if (keyPointersRef.current.size > 2 || keyDeadRef.current.has(e.pointerId)) return;
+                if (!registerRollPointer(e, el)) return;
+                completedTapRef.current = null;
                 // single finger: audition the key under the finger
                 const rect = el.getBoundingClientRect();
                 const idx = clamp(Math.floor((e.clientY - rect.top) / rowH), 0, ROWS - 1);
@@ -2432,19 +2412,7 @@ export function App() {
                 startPreview(TOP_MIDI - idx, 0);
               }}
               onPointerMove={(e) => {
-                const tracked = keyPointersRef.current.get(e.pointerId);
-                if (tracked) {
-                  tracked.x = e.clientX;
-                  tracked.y = e.clientY;
-                }
-                // two-finger gesture on the keys: the SAME shared
-                // pinch/pan state machine as the grid (beginPinch /
-                // applyPinchMove), including the single-axis zoom lock
-                if (keyPointersRef.current.size >= 2 && pinchRef.current && panRef.current && scrollRef.current) {
-                  queuePinchMove(keyPointersRef.current);
-                  return;
-                }
-                if (keyDeadRef.current.has(e.pointerId)) return;
+                if (!trackRollPointer(e)) return;
                 const kd = keyDragRef.current;
                 if (!kd) return;
                 const dy = e.clientY - kd.y;
@@ -2461,6 +2429,7 @@ export function App() {
               }}
               onPointerUp={(e) => endKeyPointer(e.pointerId)}
               onPointerCancel={(e) => endKeyPointer(e.pointerId)}
+              onLostPointerCapture={(e) => endKeyPointer(e.pointerId)}
             >
               {Array.from({ length: ROWS }, (_, i) => {
                 const midi = TOP_MIDI - i;
@@ -2509,6 +2478,7 @@ export function App() {
               onPointerMove={onGridMove}
               onPointerUp={onGridUp}
               onPointerCancel={onGridUp}
+              onLostPointerCapture={onGridUp}
               onContextMenu={(e) => e.preventDefault()}
             >
               {/* row shading, matching the keyboard: white-key rows are
@@ -2800,17 +2770,20 @@ export function App() {
                       background: isSelText ? "rgba(255,255,255,0.14)" : undefined,
                       borderRadius: 4,
                       padding: isSelText ? "0 3px" : undefined,
-                      cursor: tool === "text" || tool === "note" ? "move" : "default",
-                      pointerEvents: tool === "erase" ? "none" : "auto",
+                      cursor: tool === "text" ? "move" : "default",
+                      pointerEvents: tool === "text" ? "auto" : "none",
                     }}
                     onPointerDown={(e) => {
-                      if (tool !== "text" && tool !== "note") return;
+                      if (tool !== "text") return;
                       e.stopPropagation();
+                      const grid = gridRef.current;
+                      if (!grid || !registerRollPointer(e, grid)) return;
+                      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+                      completedTapRef.current = null;
                       takeDragSnapshot();
                       setSelectedTextId(t.id);
                       setSelectedIds([]);
                       setPrimaryId(null);
-                      try { (gridRef.current as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
                       const rect = gridRef.current?.getBoundingClientRect();
                       if (!rect) return;
                       const beats = (e.clientX - rect.left) / cellW / STEPS_PER_BEAT;
@@ -3004,6 +2977,7 @@ export function App() {
               onPointerMove={centPressMove}
               onPointerUp={centPressEnd}
               onPointerCancel={centPressEnd}
+              onLostPointerCapture={centPressEnd}
               onClick={() => {
                 // A pointer press-drag already opened/closed the list
                 // via the gesture handlers; the click that follows it
