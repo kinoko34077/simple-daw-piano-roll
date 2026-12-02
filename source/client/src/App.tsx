@@ -134,7 +134,7 @@ type Drag =
   | { kind: "handpan"; x: number; y: number; sl: number; st: number };
 
 export function App() {
-  const { project, projectRef, setProject, beginEdit, finishEdit, undoProject, redoProject, histState, loadError, reload, saveState, saveError, retrySave, backup } = useProjectState();
+  const { project, projectRef, setProject, beginEdit, finishEdit, undoProject, redoProject, histState, loadError, reload, saveState, saveError, atomicSave, recoveries, canRestore, restorePending, retrySave, backup } = useProjectState();
   const overflowCount = useMemo(() => project.notes.filter(n => !validGeometry(n)).length, [project.notes]);
   const [initialView] = useState(loadView);
   const [viewSaveFailed, setViewSaveFailed] = useState(false);
@@ -1944,14 +1944,14 @@ export function App() {
             <button
               type="button"
               title="メニュー"
-              aria-label={`メニュー(音量・ズーム・移動・書き出し)${overflowCount ? ` 旧版の終端超過 ${overflowCount}件` : ""}`}
+              aria-label={`メニュー(音量・ズーム・移動・書き出し)${overflowCount ? ` 旧版の終端超過 ${overflowCount}件` : ""}${recoveries.length ? ` 未確定の保存 ${recoveries.length}件` : ""}`}
               aria-expanded={menuOpen}
               {...tipProps("menu", "メニュー(音量・ズーム・移動・書き出し)")}
               onClick={() => { if (tipClickGuard("menu")) return; setMenuOpen((v) => !v); setBpmOpen(false); }}
               className="relative flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface2)] text-base font-bold text-[var(--text)]"
             >
               <IconMenuDots size={18} />
-              {overflowCount > 0 && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#ffb454] px-0.5 text-[10px] text-black">!</span>}
+              {(overflowCount > 0 || recoveries.length > 0) && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#ffb454] px-0.5 text-[10px] text-black">!</span>}
             </button>
           </span>
 
@@ -2265,6 +2265,14 @@ export function App() {
             {overflowCount > 0 && <div role="status" className="mt-1 rounded bg-[var(--surface)] p-2 text-xs text-[#ffb454]">
               旧版の終端超過 {overflowCount}件：元の音価を保持。移動または右端で修正できます。
               <button type="button" onClick={backup} className="ml-1 underline">バックアップ</button>
+            </div>}
+            {!atomicSave && <p className="text-xs text-[var(--dim)]">このブラウザは同時保存の排他制御に非対応です。</p>}
+            {recoveries.length > 0 && <div className="mt-2 rounded bg-[var(--surface)] p-2 text-xs text-[#ffb454]">
+              <p>未確定の保存データ：{recoveries.length}件（別タブ・中断時の退避）</p>
+              {recoveries.map((d,i) => <div key={d.key} className="mt-1 flex flex-wrap gap-2">
+                <button type="button" onClick={() => downloadProjectBackup(d.raw)} className="underline">退避データ {i+1} をバックアップ</button>
+                {canRestore(d) && <button type="button" onClick={() => restorePending(d)} className="underline">退避データ {i+1} を復元</button>}
+              </div>)}
             </div>}
             {saveError && <div role="alert" className="text-xs mt-1 text-red-300">{saveError} <button type="button" onClick={backup} className="underline">編集データをバックアップ</button></div>}
 

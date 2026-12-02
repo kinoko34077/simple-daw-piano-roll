@@ -82,7 +82,9 @@ test('edge drag scrolls with latest geometry and ends without later writes',asyn
   await page.mouse.move(375,450,{steps:8});
   await expect.poll(()=>scroll.evaluate(e=>e.scrollLeft)).toBeGreaterThan(x);
   await page.mouse.up();
-  const after=await scroll.evaluate(e=>e.scrollLeft), saved=await raw(page);
+  const after=await scroll.evaluate(e=>e.scrollLeft);
+  await expect.poll(async()=>JSON.parse(await raw(page)||'null')?.project.notes.at(-1)?.start).toBeGreaterThan(3);
+  const saved=await raw(page);
   await page.waitForTimeout(250);
   expect(await scroll.evaluate(e=>e.scrollLeft)).toBe(after);
   expect(await raw(page)).toBe(saved);
@@ -93,6 +95,7 @@ test('memo strokes stay in the roll even when captured pointer leaves its edges'
   const before=await raw(page);
   await page.mouse.move(120,450);await page.mouse.down();
   await page.mouse.move(1,0,{steps:5});await page.mouse.move(389,843,{steps:5});await page.mouse.up();
+  await expect.poll(()=>raw(page)).not.toBe(before);
   const after=await raw(page);expect(after).not.toBe(before);
   const stroke=JSON.parse(after).project.strokes.at(-1);
   expect(stroke.points.length).toBeGreaterThan(1);
@@ -261,7 +264,7 @@ test('V08 cent preset grid order, preview pitch, matching note colour and one un
     await expect.poll(async()=> (await get())[0].cents).toBe(50);
     expect(await anchor.evaluate(e=>getComputedStyle(e).backgroundColor)).toBe(color);
     await page.getByRole('button',{name:'元に戻す',exact:true}).click();
-    expect((await get())[0].cents).toBe(33);
+    await expect.poll(async()=> (await get())[0].cents).toBe(33);
     await expect(page.getByRole('button',{name:'元に戻す',exact:true})).toBeDisabled();
   }finally{await context.close();}
 });
@@ -327,6 +330,7 @@ test('V04 placement drag continues extending a note as right edge scrolls',async
     await send('touchStart',[a]);await send('touchMove',[{...a,x:377}]);
     await expect.poll(()=>sc.evaluate(e=>e.scrollLeft)).toBeGreaterThan(before+36);
     await send('touchEnd',[]);
+    await expect.poll(async()=> (await get()).length).toBe(1);
     const n=await get();expect(n).toHaveLength(1);expect(n[0].duration).toBeGreaterThan(12);
     expect(n[0].start+n[0].duration).toBeLessThanOrEqual(128);
   }finally{await context.close();}
