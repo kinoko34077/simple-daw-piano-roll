@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, ty
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type { Project } from "./project";
 import { api } from "./api";
+import { encodeMidi } from "./midi";
 import {
   IconCheck,
   IconChevronDown,
@@ -1172,50 +1173,15 @@ export function App() {
   };
 
   // ---------- MIDI export ----------
-  // Standard MIDI File (format 0). Cents are written as pitch-bend
-  // events (default bend range ±200¢ assumed); overlapping notes with
-  // different cents on the single channel can interfere — see help.
   const exportMidi = () => {
-    const TPQ = 480;
-    const stepTicks = TPQ / STEPS_PER_BEAT;
-    type Ev = { tick: number; order: number; bytes: number[] };
-    const evs: Ev[] = [];
-    const vlq = (v: number): number[] => {
-      const out = [v & 0x7f];
-      v >>= 7;
-      while (v > 0) {
-        out.unshift((v & 0x7f) | 0x80);
-        v >>= 7;
-      }
-      return out;
-    };
-    const usPerQuarter = Math.round(60000000 / project.bpm);
-    evs.push({ tick: 0, order: 0, bytes: [0xff, 0x51, 0x03, (usPerQuarter >> 16) & 0xff, (usPerQuarter >> 8) & 0xff, usPerQuarter & 0xff] });
-    for (const n of project.notes) {
-      const t0 = Math.round(n.start * stepTicks);
-      const t1 = Math.round((n.start + n.duration) * stepTicks);
-      if (n.cents !== 0) {
-        const bend = clamp(Math.round(8192 + (n.cents / 200) * 8192), 0, 16383);
-        evs.push({ tick: t0, order: 1, bytes: [0xe0, bend & 0x7f, (bend >> 7) & 0x7f] });
-      }
-      evs.push({ tick: t0, order: 2, bytes: [0x90, n.midi, 100] });
-      evs.push({ tick: t1, order: 0, bytes: [0x80, n.midi, 0] });
-      if (n.cents !== 0) evs.push({ tick: t1, order: 3, bytes: [0xe0, 0x00, 0x40] });
+    let bytes: Uint8Array;
+    try {
+      bytes = encodeMidi(project);
+    } catch (error) {
+      // Export failure does not change the editable project or its saved data.
+      window.alert(error instanceof Error ? error.message : "MIDI書き出しに失敗しました。");
+      return;
     }
-    evs.sort((a, b) => a.tick - b.tick || a.order - b.order);
-    const track: number[] = [];
-    let last = 0;
-    for (const ev of evs) {
-      track.push(...vlq(Math.max(0, ev.tick - last)), ...ev.bytes);
-      last = ev.tick;
-    }
-    track.push(0x00, 0xff, 0x2f, 0x00);
-    const bytes = new Uint8Array([
-      0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, (TPQ >> 8) & 0xff, TPQ & 0xff,
-      0x4d, 0x54, 0x72, 0x6b,
-      (track.length >>> 24) & 0xff, (track.length >>> 16) & 0xff, (track.length >>> 8) & 0xff, track.length & 0xff,
-      ...track,
-    ]);
     const url = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: "audio/midi" }));
     const a = document.createElement("a");
     a.href = url;
@@ -3488,7 +3454,7 @@ export function App() {
               <li>アイコンだけの項目は、動かさず長押し(約0.5秒)すると名前と説明がツールチップで出ます。離すと消え、その押下ではボタンの動作はしません(磁石とセントの押しっぱドラッグ選択はリストが優先されます)。</li>
               <li>照準アイコンで再生追従の ON/OFF。ON の間、再生ヘッドが画面内に収まるよう自動でスクロールします。</li>
               <li>ループ範囲はルーラー両端のハンドル(取っ手)をドラッグして調整します。ルーラーのドラッグ自体はシーク専用で、ループに化けることはありません。新規作成は右上メニューの「ループ範囲を作成」から。開始/終了はメニューの −/＋ ボタンや、ハンドル選択中の矢印キーでも変えられます。</li>
-              <li>右上メニューから MIDI書き出しができます。セントはピッチベンド(±200¢ 前提)で反映しますが、単一チャンネルのため、異なるセントのノートが重なるとベンドが干渉する場合があります。</li>
+              <li>右上メニューから MIDI書き出しができます。個別セントはMPE参考の複数チャンネルとピッチベンド(±200¢を指定)で保持します。対応音源で読み込んでください。15チャンネルで音高を保持できない重なりは書き出し時に通知します。</li>
             </ul>
 
             <h3 className="mt-4 text-sm font-bold text-[#ffb454]">セント(微分音)</h3>
