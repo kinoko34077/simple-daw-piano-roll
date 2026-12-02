@@ -2,25 +2,24 @@ import exported from '../../../data/project-data.json';
 import { projectResponse, type Project } from './project';
 
 export const PROJECT_STORAGE_KEY = 'simple-daw-piano-roll:project:v1';
-
-// Keep the exported project as the initial value, never overwrite it.
-// A malformed stored value is an error, not permission to reset user data.
-export const api = {
-  async getProject(_args: Record<string, never>) {
-    const raw = localStorage.getItem(PROJECT_STORAGE_KEY);
-    return projectResponse.parse(raw === null
-      ? { project: exported.project, updatedAt: exported.projectUpdatedAt }
-      : JSON.parse(raw));
-  },
-  async saveProject({ project }: { project: Project }) {
-    const updatedAt = new Date().toISOString();
-    const value = projectResponse.parse({ project, updatedAt });
-    // Atomic replacement: if serialization/storage fails, last saved value stays intact.
-    localStorage.setItem(PROJECT_STORAGE_KEY, JSON.stringify(value));
-    return { ok: true as const, updatedAt };
-  },
-};
-
+export function readProject() {
+  const raw = localStorage.getItem(PROJECT_STORAGE_KEY);
+  const { project, updatedAt } = projectResponse.parse(raw === null
+    ? { project: exported.project, updatedAt: exported.projectUpdatedAt }
+    : JSON.parse(raw));
+  return { project, updatedAt, raw };
+}
+export function writeProject(project: Project, expectedRaw: string | null): string {
+  // Optimistic guard against stale tabs; never overwrite an observed newer value.
+  // localStorage itself does not implement an atomic compare-and-set.
+  if (localStorage.getItem(PROJECT_STORAGE_KEY) !== expectedRaw)
+    throw new Error("別のタブで保存データが変更されました。再読み込み前に現在の編集をバックアップできます。");
+  const raw = JSON.stringify(projectResponse.parse({ project, updatedAt: new Date().toISOString() }));
+  localStorage.setItem(PROJECT_STORAGE_KEY, raw);
+  if (localStorage.getItem(PROJECT_STORAGE_KEY) !== raw)
+    throw new Error("保存の競合が発生しました。現在の編集をバックアップしてください。");
+  return raw;
+}
 export function readStoredRaw(): string | null {
   try { return localStorage.getItem(PROJECT_STORAGE_KEY); } catch { return null; }
 }

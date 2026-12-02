@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
 import type { Project } from "./project";
-import { api, readStoredRaw, downloadProjectBackup } from "./api";
+import { readStoredRaw, downloadProjectBackup } from "./api";
+import { useProjectState } from "./project-state";
 import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, loadView, persistView } from "./view";
 import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX } from "./timeline";
@@ -134,9 +134,7 @@ type Drag =
   | { kind: "handpan"; x: number; y: number; sl: number; st: number };
 
 export function App() {
-  const query = useQuery({ queryKey: ["project"], queryFn: () => api.getProject({}) });
-  const [project, setProject] = useState<Project>({ bpm: 120, notes: [], strokes: [], texts: [] });
-  const loadedRef = useRef(false);
+  const { project, projectRef, setProject, beginEdit, finishEdit, undoProject, redoProject, histState, loadError, reload, saveState, saveError, retrySave, backup } = useProjectState();
   const [initialView] = useState(loadView);
   const [viewSaveFailed, setViewSaveFailed] = useState(false);
 
@@ -158,14 +156,12 @@ export function App() {
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [currentStroke, setCurrentStroke] = useState<Stroke | null>(null);
   const [confirmClear, setConfirmClear] = useState<null | "notes" | "memos">(null);
-  const [saveState, setSaveState] = useState("読み込み中…");
   const [selRect, setSelRect] = useState<SelRect | null>(null);
   const [noteMenuId, setNoteMenuId] = useState<string | null>(null);
   const [hasClipboard, setHasClipboard] = useState(false);
   const [showMemos, setShowMemos] = useState(initialView.showMemos ?? true);
   const [dragTip, setDragTip] = useState<{ x: number; y: number; text: string } | null>(null);
-  const [histState, setHistState] = useState({ canUndo: false, canRedo: false });
-  const [rollReady, setRollReady] = useState(false);
+  const rollReady = !loadError;
   // Exposure control: help and secondary controls are hidden until asked
   // for; the cents editor is a thin bottom bar shown only while a note is
   // selected (and dismissible per note without losing the selection).
@@ -258,7 +254,7 @@ export function App() {
   const pressStartRef = useRef<{ x: number; y: number } | null>(null);
   // Pre-drag snapshot so a second finger landing mid-drag can cancel the
   // drag by reverting it (no half-moved notes left behind).
-  const dragSnapshotRef = useRef<{ project: Project; selectedIds: string[]; primaryId: string | null } | null>(null);
+  const dragSnapshotRef = useRef<{ selectedIds: string[]; primaryId: string | null; selectedTextId: string | null } | null>(null);
   // Pointers that took part in a pan (or extra fingers): their original
   // drag was cancelled, so they stay inert until they lift.
   const deadPointersRef = useRef(new Set<number>());
@@ -271,9 +267,6 @@ export function App() {
   // note deletes it.
   const selTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
   const clipboardRef = useRef<Omit<Note, "id">[] | null>(null);
-  const projectRef = useRef(project);
-  const historyRef = useRef<{ past: Project[]; future: Project[] }>({ past: [], future: [] });
-  const lastCommittedRef = useRef<Project | null>(null);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const autoScrollRef = useRef<number | null>(null);
   // Piano-key column gesture state. One finger: tap/hold = audition the
@@ -289,7 +282,6 @@ export function App() {
   const keyDeadRef = useRef(new Set<number>());
   const scrollSaveTimerRef = useRef<number | null>(null);
 
-  projectRef.current = project;
 
   // ---------- audio ----------
   const actxRef = useRef<AudioContext | null>(null);
@@ -596,60 +588,7 @@ export function App() {
   useEffect(() => () => stopPlay(true), []);
   useEffect(() => () => stopAutoScroll(), []);
 
-  // ---------- persistence ----------
-  const saveMut = useMutation({
-    mutationFn: async (p: Project) => await api.saveProject({ project: p }),
-    onSuccess: () => {
-      const t = new Date();
-      setSaveState(`保存済み ${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`);
-    },
-    onError: () => setSaveState("保存に失敗しました"),
-  });
-  const saveMutRef = useRef(saveMut);
-  saveMutRef.current = saveMut;
-
-  useEffect(() => {
-    if (query.data && !loadedRef.current) {
-      loadedRef.current = true;
-      setProject(query.data.project);
-      lastCommittedRef.current = query.data.project;
-      historyRef.current = { past: [], future: [] };
-      setHistState({ canUndo: false, canRedo: false });
-      setRollReady(true);
-      setSaveState(query.data.updatedAt ? "読み込み完了" : "新規プロジェクト");
-    }
-  }, [query.data]);
-
-  useEffect(() => {
-    if (!loadedRef.current) return;
-    setSaveState("未保存の変更あり");
-    const t = window.setTimeout(() => {
-      setSaveState("保存中…");
-      saveMutRef.current.mutate(project);
-    }, 900);
-    return () => window.clearTimeout(t);
-  }, [project]);
-
-  // Flush an unsaved edit before navigating away; localStorage writes synchronously.
-  useEffect(() => {
-    const flush = () => {
-      if (loadedRef.current) void api.saveProject({ project: projectRef.current }).catch(() => {
-        setSaveState("保存に失敗しました");
-      });
-    };
-    window.addEventListener("pagehide", flush);
-    return () => window.removeEventListener("pagehide", flush);
-  }, []);
-
-  // Undo history: coalesce rapid changes (a whole drag, typing) into one
-  // entry by committing 500ms after the project settles.
-  useEffect(() => {
-    if (!loadedRef.current || lastCommittedRef.current === null) return;
-    if (project === lastCommittedRef.current) return;
-    const t = window.setTimeout(commitHistory, 500);
-    return () => window.clearTimeout(t);
-  }, [project]);
-
+  // ---------- view preferences ----------
   useEffect(() => {
     setViewSaveFailed(!persistView({ cellW, rowH, metro: metroOn, paletteMin, snapIdx, followPlay,
       showLabels, scrubAudition, showMemos, loop, loopRange, volume }));
@@ -857,54 +796,14 @@ export function App() {
   };
 
   // ---------- undo / redo ----------
-  const syncHistState = () =>
-    setHistState({
-      canUndo: historyRef.current.past.length > 0,
-      canRedo: historyRef.current.future.length > 0,
-    });
-  const commitHistory = () => {
-    const last = lastCommittedRef.current;
-    const cur = projectRef.current;
-    if (!last || cur === last) return;
-    historyRef.current.past.push(last);
-    if (historyRef.current.past.length > 100) historyRef.current.past.shift();
-    historyRef.current.future = [];
-    lastCommittedRef.current = cur;
-    syncHistState();
-  };
   const pruneSelectionTo = (p: Project) => {
     setSelectedIds((ids) => ids.filter((id) => p.notes.some((n) => n.id === id)));
     setPrimaryId((cur) => (cur && p.notes.some((n) => n.id === cur) ? cur : null));
     setSelectedTextId((cur) => (cur && p.texts.some((t) => t.id === cur) ? cur : null));
     setNoteMenuId(null);
   };
-  const undo = () => {
-    commitHistory(); // flush a just-finished edit so it becomes redoable
-    const prev = historyRef.current.past.pop();
-    if (!prev) {
-      syncHistState();
-      return;
-    }
-    const cur = lastCommittedRef.current;
-    if (cur) historyRef.current.future.push(cur);
-    lastCommittedRef.current = prev;
-    setProject(prev);
-    pruneSelectionTo(prev);
-    syncHistState();
-  };
-  const redo = () => {
-    const next = historyRef.current.future.pop();
-    if (!next) {
-      syncHistState();
-      return;
-    }
-    const cur = lastCommittedRef.current;
-    if (cur) historyRef.current.past.push(cur);
-    lastCommittedRef.current = next;
-    setProject(next);
-    pruneSelectionTo(next);
-    syncHistState();
-  };
+  const undo = () => { const p=undoProject(); if (p) pruneSelectionTo(p); };
+  const redo = () => { const p=redoProject(); if (p) pruneSelectionTo(p); };
 
   // ---------- copy / paste ----------
   const copyNotes = (ids: string[]) => {
@@ -1180,21 +1079,17 @@ export function App() {
   // note, or half-erased item is left behind.
   const takeDragSnapshot = () => {
     if (!dragSnapshotRef.current) {
-      dragSnapshotRef.current = {
-        project: projectRef.current,
-        selectedIds: [...selectedIds],
-        primaryId,
-      };
+      beginEdit("gesture");
+      dragSnapshotRef.current = { selectedIds: [...selectedIds], primaryId, selectedTextId };
     }
   };
   const cancelDragForPan = () => {
     const snap = dragSnapshotRef.current;
-    if (snap && snap.project !== projectRef.current) {
-      setProject(snap.project);
-      setSelectedIds(snap.selectedIds.filter((id) => snap.project.notes.some((n) => n.id === id)));
-      setPrimaryId(
-        snap.primaryId && snap.project.notes.some((n) => n.id === snap.primaryId) ? snap.primaryId : null,
-      );
+    if (snap) {
+      finishEdit("gesture", false);
+      setSelectedIds(snap.selectedIds);
+      setPrimaryId(snap.primaryId);
+      setSelectedTextId(snap.selectedTextId);
     }
     dragSnapshotRef.current = null;
     dragRef.current = null;
@@ -1680,6 +1575,7 @@ export function App() {
       dragSnapshotRef.current = null;
       return;
     }
+    if (e.type === "pointercancel") { cancelDragForPan(); return; }
     clearLongPress();
     const drag = dragRef.current;
     if (drag?.kind === "pen" && strokeRef.current) {
@@ -1697,6 +1593,7 @@ export function App() {
       if (ids.length > 0) setSelectedTextId(null);
       setSelRect(null);
     }
+    finishEdit("gesture");
     dragRef.current = null;
     dragSnapshotRef.current = null;
     stopPreview();
@@ -1784,14 +1681,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  if (!query.error && (query.isPending || !loadedRef.current)) {
-    return (
-      <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)]">
-        <p className="text-sm text-[var(--dim)]">ピアノロールを読み込み中…</p>
-      </div>
-    );
-  }
-  if (query.error) {
+  if (loadError) {
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-[var(--bg)] px-4 text-center">
         <p className="text-sm text-[var(--text)]">読み込みに失敗しました。</p>
@@ -1799,7 +1689,7 @@ export function App() {
         {readStoredRaw() !== null && <button type="button" onClick={() => { const raw = readStoredRaw(); if (raw !== null) downloadProjectBackup(raw); }} className="rounded-lg bg-[var(--surface2)] px-4 py-2 text-sm">保存データをバックアップ</button>}
         <button
           type="button"
-          onClick={() => void query.refetch()}
+          onClick={reload}
           className="rounded-lg bg-[var(--surface2)] px-4 py-2 text-sm text-[var(--text)]"
         >
           再読み込み
@@ -2037,6 +1927,8 @@ export function App() {
                   min={BPM_MIN}
                   max={BPM_MAX}
                   value={project.bpm}
+                  onFocus={() => beginEdit("bpm")}
+                  onBlur={() => finishEdit("bpm")}
                   onChange={(e) => setProject((p) => ({ ...p, bpm: clamp(Number(e.target.value) || 120, BPM_MIN, BPM_MAX) }))}
                   className="w-16 rounded-md bg-[var(--surface)] px-1 py-1.5 text-center font-mono text-[var(--text)]"
                 />
@@ -2049,6 +1941,9 @@ export function App() {
                 min={BPM_MIN}
                 max={BPM_MAX}
                 value={project.bpm}
+                onPointerDown={() => beginEdit("bpm-slider")}
+                onPointerUp={() => finishEdit("bpm-slider")}
+                onPointerCancel={() => finishEdit("bpm-slider", false)}
                 onChange={(e) => setProject((p) => ({ ...p, bpm: Number(e.target.value) }))}
                 className="mt-2 w-full"
               />
@@ -2320,6 +2215,7 @@ export function App() {
             <p className="mt-3 text-xs text-[var(--dim)]">
               ノート {project.notes.length} 件 / メモ {project.strokes.length + project.texts.length} 件 ・ {saveState}{viewSaveFailed ? " / 表示設定の保存失敗" : ""}
             </p>
+            {saveError && <div role="alert" className="text-xs mt-1 text-red-300">{saveError} <button type="button" onClick={backup} className="underline">編集データをバックアップ</button></div>}
 
             <div className="mt-3 flex gap-2 border-t border-[var(--border)] pt-3">
               <button
@@ -2359,6 +2255,16 @@ export function App() {
           </div>
         )}
       </header>
+
+      {saveError && !menuOpen && (
+        <div role="alert" className="absolute left-2 right-2 top-24 z-50 rounded-lg border border-red-500/60 bg-[var(--surface2)] p-2 text-xs shadow-lg">
+          <p>保存できない状態です。{saveError}</p>
+          <div className="flex gap-2 mt-1">
+            <button type="button" onClick={backup} className="rounded bg-[var(--surface)] px-2">編集データをバックアップ</button>
+            <button type="button" onClick={retrySave} className="rounded bg-[var(--surface)] px-2">再試行</button>
+          </div>
+        </div>
+      )}
 
       {/* piano roll */}
       <div className="relative min-h-0 flex-1">
@@ -2866,7 +2772,8 @@ export function App() {
                       onChange={(e) =>
                         setProject((p) => ({ ...p, texts: p.texts.map((x) => (x.id === t.id ? { ...x, text: e.target.value } : x)) }))
                       }
-                      onBlur={() => setEditingTextId(null)}
+                      onFocus={() => beginEdit("text")}
+                      onBlur={() => { finishEdit("text"); setEditingTextId(null); }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
                       }}
@@ -2899,6 +2806,7 @@ export function App() {
                     onPointerDown={(e) => {
                       if (tool !== "text" && tool !== "note") return;
                       e.stopPropagation();
+                      takeDragSnapshot();
                       setSelectedTextId(t.id);
                       setSelectedIds([]);
                       setPrimaryId(null);
@@ -3189,6 +3097,8 @@ export function App() {
               aria-label="テキストメモ内容"
               type="text"
               value={selectedText.text}
+              onFocus={() => beginEdit("text")}
+              onBlur={() => finishEdit("text")}
               placeholder="メモの文字を入力"
               onChange={(e) => updateText(selectedText.id, { text: e.target.value })}
               className="min-w-44 flex-1 rounded-md bg-[var(--surface2)] px-2 py-2 text-[var(--text)]"
