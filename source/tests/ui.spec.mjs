@@ -1,0 +1,63 @@
+import { test, expect } from '@playwright/test';
+const grid=p=>p.getByRole('application',{name:'ピアノロール グリッド'});
+const menu=p=>p.getByRole('button',{name:/^メニュー\(音量/});
+const key='simple-daw-piano-roll:project:v1';
+async function open(p,width=320,height=844){await p.setViewportSize({width,height});await p.goto('./');await expect(grid(p)).toBeVisible();}
+for(const width of [320,390])test('cents two-row bar reachable at '+width,async({page})=>{
+  await open(page,width);await grid(page).focus();await page.keyboard.press('Control+a');
+  const sheet=page.getByRole('dialog',{name:/^セント調整 /});await expect(sheet).toBeVisible();
+  const bounds=await sheet.boundingBox();expect(bounds.height).toBeLessThanOrEqual(844*.13);
+  for(const b of await sheet.getByRole('button').all()){
+    const r=await b.boundingBox();expect(r.x).toBeGreaterThanOrEqual(0);expect(r.x+r.width).toBeLessThanOrEqual(width+1);
+  }
+  const roll=await page.locator('.roll-scroll').last().boundingBox();expect(roll.y+roll.height).toBeLessThanOrEqual(bounds.y+1);
+  await sheet.getByRole('button',{name:/^セント [+-]?\d+¢/}).click();
+  const input=sheet.getByRole('spinbutton',{name:'セント調整 (¢)'});
+  await expect(input).toBeVisible();
+  for(const b of await sheet.getByRole('button').all()){const r=await b.boundingBox();expect(r.x+r.width).toBeLessThanOrEqual(width+1);}
+});
+test('short viewport menu scrolls and closing resets destructive confirmation',async({page})=>{
+  await open(page,320,420);await menu(page).click();
+  const dialog=page.getByRole('dialog',{name:'メニュー',exact:true});
+  const clear=dialog.getByRole('button',{name:'ノートを全て消去'});
+  await clear.click();await expect(clear).toContainText('本当に');
+  await page.keyboard.press('Escape');await expect(dialog).not.toBeVisible();
+  await menu(page).click();await expect(clear).not.toContainText('本当に');
+  expect(await page.locator('[data-note-id]').count()).toBe(24);
+});
+test('help focus returns and keyboard list selection is not intercepted by playback',async({page})=>{
+  await open(page,390);const help=page.getByRole('button',{name:/^ヘルプ\(/});
+  await help.focus();await page.keyboard.press('Space');
+  const close=page.getByRole('button',{name:'ヘルプを閉じる'});await expect(close).toBeFocused();
+  await page.keyboard.press('Tab');await expect(close).toBeFocused();
+  await page.keyboard.press('Escape');await expect(help).toBeFocused();
+  await expect(page.getByRole('button',{name:'再生',exact:true})).toBeVisible();
+  const magnet=page.getByRole('button',{name:/^クオンタイズ\(磁石\)/});
+  await magnet.focus();await page.keyboard.press('Enter');
+  await expect(page.getByRole('listbox',{name:/クオンタイズ一覧/})).toBeVisible();
+  await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter');
+  await expect(page.getByRole('listbox',{name:/クオンタイズ一覧/})).not.toBeVisible();
+  await expect(magnet).toBeFocused();
+});
+test('empty and escaped tempo/cents input preserve original values',async({page})=>{
+  await open(page,390);const tempo=page.getByRole('button',{name:/^BPM 70/});
+  await tempo.click();const bpm=page.getByRole('spinbutton',{name:'BPM',exact:true});
+  await bpm.fill('');await bpm.press('Enter');await expect(tempo).toHaveText('70');
+  await bpm.fill('99');await bpm.press('Escape');await expect(tempo).toHaveText('70');
+  await page.getByRole('button',{name:'BPM調整を閉じる'}).click();
+  await page.mouse.click(100,450);
+  const cents=page.getByRole('button',{name:/^セント [+-]?\d+¢/});
+  await cents.click();const input=page.getByRole('spinbutton',{name:'セント調整 (¢)'});
+  await input.fill('33');await input.press('Enter');
+  await expect(cents).toContainText('33');
+  await cents.click();await input.fill('');await input.press('Enter');await expect(cents).toContainText('33');
+  await cents.click();await input.fill('50');await input.press('Escape');await expect(cents).toContainText('33');
+  expect(await page.evaluate(k=>JSON.parse(localStorage.getItem(k)).project.notes.at(-1).cents,key)).toBe(33);
+});
+test('short loop handles remain separately reachable',async({page})=>{
+  await page.addInitScript(()=>localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:2,rowH:20,sl:0,loop:true,loopRange:{start:2,end:3}})));
+  await open(page,320);
+  const start=page.getByRole('slider',{name:/^ループ開始位置ハンドル/}),end=page.getByRole('slider',{name:/^ループ終了位置ハンドル/});
+  const a=await start.boundingBox(),b=await end.boundingBox();expect(a.width).toBe(28);expect(b.width).toBe(28);expect(a.x+a.width).toBeLessThanOrEqual(b.x+0.5);
+  await end.focus();await page.keyboard.press('ArrowRight');await expect(end).toHaveAttribute('aria-valuenow','4');
+});

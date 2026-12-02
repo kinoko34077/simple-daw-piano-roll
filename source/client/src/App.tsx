@@ -1,7 +1,13 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { Project } from "./project";
-import { api } from "./api";
+import { readStoredRaw, downloadProjectBackup } from "./api";
+import { useProjectState } from "./project-state";
+import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, loadView, persistView } from "./view";
+import { encodeMidi } from "./midi";
+import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX } from "./timeline";
+import { makePlan, positionAt, eventsIn, envelopeTimes, type Plan } from "./playback";
+import { createVoice, releaseVoice, playbackGain, scrubGain, type Voice } from "./audio";
+import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, type Note } from "./edit";
 import {
   IconCheck,
   IconChevronDown,
@@ -36,12 +42,10 @@ import {
   IconTrash,
   IconType,
   IconUndo,
-  IconVolume,
   IconX,
 } from "./icons";
 
 // ---------- types ----------
-type Note = { id: string; midi: number; start: number; duration: number; cents: number };
 type Pt = { x: number; y: number };
 type Stroke = { id: string; color: string; width: number; points: Pt[] };
 type TextMemo = { id: string; x: number; y: number; text: string; color: string; size: number };
@@ -49,40 +53,9 @@ type Tool = "select" | "note" | "hand" | "pen" | "text" | "erase";
 type SelRect = { x0: number; y0: number; x1: number; y1: number };
 
 // ---------- constants ----------
-const TOP_MIDI = 119; // B8
-const BOTTOM_MIDI = 0; // C-1
 const ROWS = TOP_MIDI - BOTTOM_MIDI + 1;
-const TOTAL_BARS = 8;
-const BEATS_PER_BAR = 4;
-const STEPS_PER_BEAT = 4;
-const TOTAL_STEPS = TOTAL_BARS * BEATS_PER_BAR * STEPS_PER_BEAT; // 128
 const KEY_W = 44;
 const RULER_H = 22;
-const CELL_MIN = 6;
-const CELL_MAX = 48;
-const ROW_MIN = 10;
-const ROW_MAX = 40;
-// Quantize / snap intervals, labelled exactly as FL Studio's Piano
-// roll snap menu (English kept as-is). step = the snap interval in
-// 16th-step units (1 beat = 4 steps, 1 bar = 16 steps). "(none)" is
-// index 0 and means the magnet is OFF (no snapping at all); any other
-// item means the magnet is ON at that interval. There is no second
-// division control anywhere — this list, chosen at the magnet button, is
-// the single source.
-const SNAP_ITEMS = [
-  { label: "(none)", step: 0 },
-  { label: "Step", step: 1 },
-  { label: "1/6 step", step: 1 / 6 },
-  { label: "1/4 step", step: 0.25 },
-  { label: "1/3 step", step: 1 / 3 },
-  { label: "1/2 step", step: 0.5 },
-  { label: "1/6 beat", step: 4 / 6 },
-  { label: "1/4 beat", step: 1 },
-  { label: "1/3 beat", step: 4 / 3 },
-  { label: "1/2 beat", step: 2 },
-  { label: "Beat", step: 4 },
-  { label: "Bar", step: 16 },
-] as const;
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const MEMO_COLORS = ["#FF7EB6", "#FFD166", "#5EEAD4", "#FFFFFF", "#B6F09C"];
 // Cents presets: ONE shared definition for the preset grid AND the
@@ -129,23 +102,6 @@ const centColor = (cents: number): string => {
 const LONG_PRESS_MS = 450;
 const MOVE_THRESHOLD = 10; // px before a press counts as a drag (cancels long-press)
 const EDGE_PX = 56; // edge auto-scroll zone (px from the viewport edge) during drags
-const VIEW_LS_KEY = "jianyi-daw-pianororu:view";
-
-type ViewState = { cellW?: number; rowH?: number; sl?: number; st?: number; metro?: boolean; paletteMin?: boolean };
-const loadView = (): ViewState | null => {
-  try {
-    const raw = localStorage.getItem(VIEW_LS_KEY);
-    return raw ? (JSON.parse(raw) as ViewState) : null;
-  } catch {
-    return null;
-  }
-};
-const persistView = (patch: ViewState) => {
-  try {
-    localStorage.setItem(VIEW_LS_KEY, JSON.stringify({ ...(loadView() ?? {}), ...patch }));
-  } catch { /* storage unavailable */ }
-};
-
 const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const noteName = (midi: number) => `${NOTE_NAMES[midi % 12] ?? "?"}${Math.floor(midi / 12) - 1}`;
@@ -165,11 +121,9 @@ type Drag =
       offPitch: number;
       x0: number;
       y0: number;
-      origStart: number;
-      origMidi: number;
       lastDS: number;
       lastDM: number;
-      group: { id: string; start: number; midi: number }[];
+      group: Note[];
     }
   | { kind: "resize"; id: string }
   | { kind: "pen" }
@@ -180,41 +134,50 @@ type Drag =
   | { kind: "handpan"; x: number; y: number; sl: number; st: number };
 
 export function App() {
-  const query = useQuery({ queryKey: ["project"], queryFn: () => api.getProject({}) });
-  const [project, setProject] = useState<Project>({ bpm: 120, notes: [], strokes: [], texts: [] });
-  const loadedRef = useRef(false);
+  const { project, projectRef, setProject, beginEdit, finishEdit, undoProject, redoProject, histState, loadError, reload, saveState, saveError, retrySave, backup } = useProjectState();
+  const [initialView] = useState(loadView);
+  const [viewSaveFailed, setViewSaveFailed] = useState(false);
 
   const [tool, setTool] = useState<Tool>("note");
   const [memoColor, setMemoColor] = useState<string>(MEMO_COLORS[0] ?? "#FF7EB6");
-  const [snapIdx, setSnapIdx] = useState(1); // SNAP_ITEMS index; default "Step"
+  const [snapIdx, setSnapIdx] = useState(initialView.snapIdx ?? 1); // SNAP_ITEMS index; default "Step"
   const snapOn = snapIdx > 0; // "(none)" selected = magnet off
-  const [cellW, setCellW] = useState(() => clamp(loadView()?.cellW ?? 18, CELL_MIN, CELL_MAX));
-  const [rowH, setRowH] = useState(() => clamp(loadView()?.rowH ?? 20, ROW_MIN, ROW_MAX));
-  const [followPlay, setFollowPlay] = useState(false);
-  const [showLabels, setShowLabels] = useState(true);
-  const [loopRange, setLoopRange] = useState<{ start: number; end: number } | null>(null);
-  const [scrubAudition, setScrubAudition] = useState(true);
+  const [cellW, setCellW] = useState(initialView.cellW ?? 18);
+  const [rowH, setRowH] = useState(initialView.rowH ?? 20);
+  const [followPlay, setFollowPlay] = useState(initialView.followPlay ?? false);
+  const [showLabels, setShowLabels] = useState(initialView.showLabels ?? true);
+  const [loopRange, setLoopRange] = useState<{ start: number; end: number } | null>(initialView.loopRange ?? null);
+  const [scrubAudition, setScrubAudition] = useState(initialView.scrubAudition ?? true);
   const [scrubIds, setScrubIds] = useState<string[]>([]);
   const [bpmOpen, setBpmOpen] = useState(false);
+  const [bpmDraft, setBpmDraft] = useState<string | null>(null);
+  const bpmCancelRef = useRef(false);
+  const centCancelRef = useRef(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [primaryId, setPrimaryId] = useState<string | null>(null);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [currentStroke, setCurrentStroke] = useState<Stroke | null>(null);
   const [confirmClear, setConfirmClear] = useState<null | "notes" | "memos">(null);
-  const [saveState, setSaveState] = useState("読み込み中…");
   const [selRect, setSelRect] = useState<SelRect | null>(null);
   const [noteMenuId, setNoteMenuId] = useState<string | null>(null);
   const [hasClipboard, setHasClipboard] = useState(false);
-  const [showMemos, setShowMemos] = useState(true);
+  const [showMemos, setShowMemos] = useState(initialView.showMemos ?? true);
   const [dragTip, setDragTip] = useState<{ x: number; y: number; text: string } | null>(null);
-  const [histState, setHistState] = useState({ canUndo: false, canRedo: false });
-  const [rollReady, setRollReady] = useState(false);
+  const rollReady = !loadError;
   // Exposure control: help and secondary controls are hidden until asked
   // for; the cents editor is a thin bottom bar shown only while a note is
   // selected (and dismissible per note without losing the selection).
   const [helpOpen, setHelpOpen] = useState(false);
+  const helpCloseRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (!helpOpen) return;
+    const previous = document.activeElement as HTMLElement | null;
+    helpCloseRef.current?.focus();
+    return () => previous?.focus();
+  }, [helpOpen]);
   const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => { if (!menuOpen) setConfirmClear(null); }, [menuOpen]);
   const [sheetDismissedFor, setSheetDismissedFor] = useState<string | null>(null);
   // Cents bar interactions. The cents value shown next to the pitch IS
   // the editor: tapping it swaps it in place for a numeric input
@@ -233,7 +196,7 @@ export function App() {
   const centBtnRef = useRef<HTMLButtonElement | null>(null);
   const centSuppressClickRef = useRef(0);
   const centPopRef = useRef<HTMLDivElement | null>(null);
-  const centGestureRef = useRef(false);
+  const centGestureRef = useRef<number | null>(null);
   // Magnet (quantize) press-and-drag list: same interaction pattern as
   // the cents preset list, anchored at the magnet button. The list is
   // position:fixed (anchor captured when it opens) so the toolbar's
@@ -245,27 +208,35 @@ export function App() {
   const magnetHiRef = useRef<number | null>(null);
   const magnetBtnRef = useRef<HTMLButtonElement | null>(null);
   const magnetPopRef = useRef<HTMLDivElement | null>(null);
-  const magnetGestureRef = useRef(false);
+  const magnetGestureRef = useRef<number | null>(null);
   const magnetSuppressClickRef = useRef(0);
+  useEffect(() => { if (centPopClick) centPopRef.current?.querySelector<HTMLElement>('[aria-selected="true"],[role="option"]')?.focus(); }, [centPopClick]);
+  useEffect(() => { if (magnetPopClick) magnetPopRef.current?.querySelector<HTMLElement>('[aria-selected="true"],[role="option"]')?.focus(); }, [magnetPopClick]);
+  const listKeys = (e: React.KeyboardEvent<HTMLElement>, columns: number) => {
+    const keys: Record<string,number> = {ArrowLeft:-1,ArrowRight:1,ArrowUp:-columns,ArrowDown:columns};
+    const delta = keys[e.key]; if (delta === undefined) return;
+    const options = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="option"]'));
+    const i = options.indexOf(document.activeElement as HTMLElement);
+    if (i >= 0 && options.length) { e.preventDefault(); options[(i+delta+options.length)%options.length]?.focus(); }
+  };
   // Metronome on/off (persisted with the view state).
-  const [metroOn, setMetroOn] = useState(() => loadView()?.metro ?? false);
+  const [metroOn, setMetroOn] = useState(initialView.metro ?? false);
   // Pen colour palette panel (floating over the roll's top-right):
   // minimised to just the palette button, or expanded to the swatches.
-  const [paletteMin, setPaletteMin] = useState(() => loadView()?.paletteMin ?? false);
+  const [paletteMin, setPaletteMin] = useState(initialView.paletteMin ?? false);
   // Long-press tooltip (shared by icon-only controls): holding a
   // button still for ~0.5s shows its name + one-liner near it;
   // releasing hides it and suppresses that press's click.
   const [tip, setTip] = useState<{ text: string; left: number; top: number; above: boolean } | null>(null);
   const tipTimerRef = useRef<number | null>(null);
   const tipStartRef = useRef<{ x: number; y: number } | null>(null);
-  const tipSuppressRef = useRef<{ key: string; t: number } | null>(null);
+  const tipSuppressRef = useRef<string | null>(null);
 
   const [playing, setPlaying] = useState(false);
-  const [loop, setLoop] = useState(true);
-  const [volume, setVolume] = useState(0.7);
+  const [loop, setLoop] = useState(initialView.loop ?? true);
+  const [volume, setVolume] = useState(initialView.volume ?? 0.7);
   const [playStep, setPlayStep] = useState(0);
   const playStepRef = useRef(0);
-  const metroOnRef = useRef(metroOn);
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -296,29 +267,24 @@ export function App() {
   // Loop-range edge handles on the ruler: the ONLY way an edge moves is
   // by dragging its handle (or the menu steppers). The ruler drag itself
   // is seek/scrub only — it can never morph into a loop edit.
-  const loopHandleRef = useRef<{ edge: "start" | "end" } | null>(null);
+  const loopHandleRef = useRef<{ edge: "start" | "end"; id: number; offset: number; before: { start: number; end: number } } | null>(null);
   // Where the current single-finger press started; any long-press timer
   // is cancelled the moment the pointer moves past MOVE_THRESHOLD from
   // here, shared by every long-press judgement (notes, empty cells).
   const pressStartRef = useRef<{ x: number; y: number } | null>(null);
   // Pre-drag snapshot so a second finger landing mid-drag can cancel the
   // drag by reverting it (no half-moved notes left behind).
-  const dragSnapshotRef = useRef<{ project: Project; selectedIds: string[]; primaryId: string | null } | null>(null);
+  const dragSnapshotRef = useRef<{ selectedIds: string[]; primaryId: string | null; selectedTextId: string | null } | null>(null);
   // Pointers that took part in a pan (or extra fingers): their original
   // drag was cancelled, so they stay inert until they lift.
-  const deadPointersRef = useRef(new Set<number>());
+  const pinchPairRef = useRef<[number, number] | null>(null);
+  const suppressRollRef = useRef(false);
   const longPressRef = useRef<number | null>(null);
   const pressTokenRef = useRef(0);
-  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
-  // Select-tool double-tap tracking, kept separate from the note
-  // tool's (its double-tap opens the note menu): with the select tool,
-  // a double-tap on empty space places a note and a double-tap on a
-  // note deletes it.
-  const selTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
-  const clipboardRef = useRef<{ items: Omit<Note, "id">[]; minStart: number } | null>(null);
-  const projectRef = useRef(project);
-  const historyRef = useRef<{ past: Project[]; future: Project[] }>({ past: [], future: [] });
-  const lastCommittedRef = useRef<Project | null>(null);
+  type Tap = { tool: "note" | "select"; x: number; y: number; noteId: string | null };
+  const tapCandidateRef = useRef<Tap | null>(null);
+  const completedTapRef = useRef<(Tap & { time: number }) | null>(null);
+  const clipboardRef = useRef<Omit<Note, "id">[] | null>(null);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const autoScrollRef = useRef<number | null>(null);
   // Piano-key column gesture state. One finger: tap/hold = audition the
@@ -328,15 +294,9 @@ export function App() {
   // pinch/pan state machine as the grid (pinchRef / panRef), so a pinch
   // on the keys zooms row height with the pitch under the midpoint
   // anchored, sharing the one rowH state with the grid.
-  const keyPointersRef = useRef(new Map<number, { x: number; y: number }>());
-  const keyDragRef = useRef<{ y: number; st: number; scrolling: boolean } | null>(null);
-  // Fingers left over from a finished key pinch stay inert until lifted.
-  const keyDeadRef = useRef(new Set<number>());
+  const keyDragRef = useRef<{ x: number; y: number; st: number; scrolling: boolean } | null>(null);
   const scrollSaveTimerRef = useRef<number | null>(null);
-  const seekTimerRef = useRef<number | null>(null);
-  const seekingRef = useRef(false);
 
-  projectRef.current = project;
 
   // ---------- audio ----------
   const actxRef = useRef<AudioContext | null>(null);
@@ -345,25 +305,33 @@ export function App() {
   // Hold-to-audition voice: sounds only while the pointer is held down, its
   // frequency follows the note under the drag, and it stops the moment the
   // pointer is released (no fixed length, no sustain/release tail).
-  const voiceRef = useRef<{ osc: OscillatorNode; gain: GainNode } | null>(null);
+  const voiceRef = useRef<Voice | null>(null);
+  const [audioError, setAudioError] = useState(false);
   const playRef = useRef<{
     startCtx: number;
-    startStep: number;
-    secPerStep: number;
-    absScheduled: number;
+    plan: Plan;
+    scheduled: number;
+    resumeAt: number;
     timer: number;
     raf: number;
   } | null>(null);
 
   const ensureAudio = () => {
-    if (!actxRef.current) {
+    try {
+    if (!actxRef.current || actxRef.current.state === "closed") {
       const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       actxRef.current = new AC();
       masterRef.current = actxRef.current.createGain();
       masterRef.current.gain.value = volume * 0.9;
       masterRef.current.connect(actxRef.current.destination);
     }
-    return actxRef.current;
+    const ctx = actxRef.current;
+    if (ctx.state !== "running") void ctx.resume().then(() => setAudioError(false)).catch(() => {
+      if (actxRef.current === ctx) { stopPlay(false); setAudioError(true); }
+    });
+    else setAudioError(false);
+    return ctx;
+    } catch { setAudioError(true); return null; }
   };
 
   useEffect(() => {
@@ -376,19 +344,16 @@ export function App() {
     const ctx = actxRef.current;
     const master = masterRef.current;
     if (!ctx || !master) return;
-    const osc = ctx.createOscillator();
-    osc.type = "sawtooth";
-    osc.frequency.value = freqOf(midi, cents);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, when);
-    g.gain.exponentialRampToValueAtTime(Math.max(0.001, vol), when + 0.008);
-    g.gain.setValueAtTime(Math.max(0.001, vol), Math.max(when + 0.008, when + dur - 0.06));
-    g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
-    osc.connect(g).connect(master);
+    const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(midi, cents), o => activeOscRef.current.delete(o));
+    const { attack, release } = envelopeTimes(dur);
+    const floor = Math.min(0.0001, vol * 0.01);
+    g.gain.setValueAtTime(floor, when);
+    g.gain.exponentialRampToValueAtTime(vol, when + attack);
+    g.gain.setValueAtTime(vol, when + dur - release);
+    g.gain.exponentialRampToValueAtTime(floor, when + dur);
     osc.start(when);
-    osc.stop(when + dur + 0.05);
+    osc.stop(when + dur);
     activeOscRef.current.add(osc);
-    osc.onended = () => activeOscRef.current.delete(osc);
   };
 
   // Metronome click: a short square blip, deliberately NOT the saw
@@ -399,17 +364,14 @@ export function App() {
     const ctx = actxRef.current;
     const master = masterRef.current;
     if (!ctx || !master) return;
-    const osc = ctx.createOscillator();
-    osc.type = "square";
-    osc.frequency.value = accent ? 1960 : 1318;
-    const g = ctx.createGain();
+    const { osc, gain: g } = createVoice(ctx, master, "square", accent ? 1960 : 1318, o => activeOscRef.current.delete(o));
     const peak = accent ? 0.2 : 0.12;
     g.gain.setValueAtTime(0.0001, when);
     g.gain.exponentialRampToValueAtTime(peak, when + 0.002);
     g.gain.exponentialRampToValueAtTime(0.0001, when + 0.045);
-    osc.connect(g).connect(master);
     osc.start(when);
     osc.stop(when + 0.06);
+    activeOscRef.current.add(osc);
   };
 
   const stopPreview = () => {
@@ -418,29 +380,19 @@ export function App() {
     voiceRef.current = null;
     const ctx = actxRef.current;
     if (!ctx) return;
-    const t = ctx.currentTime;
-    try {
-      // ~10ms fade only to avoid a click; no sustain or release tail.
-      v.gain.gain.cancelScheduledValues(t);
-      v.gain.gain.setTargetAtTime(0.0001, t, 0.003);
-      v.osc.stop(t + 0.03);
-    } catch { /* already stopped */ }
+    releaseVoice(ctx, v, 0.003);
   };
 
   const startPreview = (midi: number, cents: number) => {
     const ctx = ensureAudio();
-    void ctx.resume();
+    if (!ctx) return;
     stopPreview();
     const master = masterRef.current;
     if (!master) return;
-    const osc = ctx.createOscillator();
-    osc.type = "sawtooth";
-    osc.frequency.value = freqOf(midi, cents);
-    const g = ctx.createGain();
+    const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(midi, cents));
     const t = ctx.currentTime;
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(0.3, t + 0.006);
-    osc.connect(g).connect(master);
     osc.start();
     voiceRef.current = { osc, gain: g };
   };
@@ -460,7 +412,7 @@ export function App() {
   // lifts — no fixed-length sustain, and no retrigger while wiggling
   // inside the same note (leaving and re-entering re-arms it). Chords
   // sound together, and sounding notes are highlighted via scrubIds.
-  const scrubVoicesRef = useRef(new Map<string, { osc: OscillatorNode; gain: GainNode }>());
+  const scrubVoicesRef = useRef(new Map<string, Voice>());
 
   const stopScrubVoice = (id: string) => {
     const v = scrubVoicesRef.current.get(id);
@@ -468,12 +420,7 @@ export function App() {
     scrubVoicesRef.current.delete(id);
     const ctx = actxRef.current;
     if (!ctx) return;
-    const t = ctx.currentTime;
-    try {
-      v.gain.gain.cancelScheduledValues(t);
-      v.gain.gain.setTargetAtTime(0.0001, t, 0.004);
-      v.osc.stop(t + 0.03);
-    } catch { /* already stopped */ }
+    releaseVoice(ctx, v, 0.004);
   };
 
   const stopScrubAudition = () => {
@@ -484,7 +431,7 @@ export function App() {
   const updateScrubAudition = (pos: number) => {
     if (!scrubAudition) return;
     const ctx = ensureAudio();
-    void ctx.resume();
+    if (!ctx) return;
     const master = masterRef.current;
     if (!master) return;
     const active = projectRef.current.notes.filter(
@@ -494,16 +441,18 @@ export function App() {
     for (const id of [...scrubVoicesRef.current.keys()]) {
       if (!activeIds.has(id)) stopScrubVoice(id);
     }
+    const level = scrubGain(active.length);
     for (const n of active) {
-      if (scrubVoicesRef.current.has(n.id)) continue;
-      const osc = ctx.createOscillator();
-      osc.type = "sawtooth";
-      osc.frequency.value = freqOf(n.midi, n.cents);
-      const g = ctx.createGain();
+      const existing = scrubVoicesRef.current.get(n.id);
+      if (existing) {
+        existing.gain.gain.cancelScheduledValues(ctx.currentTime);
+        existing.gain.gain.setTargetAtTime(level, ctx.currentTime, 0.004);
+        continue;
+      }
+      const { osc, gain: g } = createVoice(ctx, master, "sawtooth", freqOf(n.midi, n.cents));
       const t = ctx.currentTime;
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(0.22, t + 0.006);
-      osc.connect(g).connect(master);
+      g.gain.setValueAtTime(Math.min(0.0001, level * 0.01), t);
+      g.gain.exponentialRampToValueAtTime(level, t + 0.006);
       osc.start();
       scrubVoicesRef.current.set(n.id, { osc, gain: g });
     }
@@ -525,23 +474,26 @@ export function App() {
   );
 
   // ---------- playback ----------
-  const stopPlay = (reset: boolean) => {
+  const silenceScheduled = () => {
+    for (const o of activeOscRef.current) {
+      try { o.stop(); } catch { /* already stopped */ }
+    }
+    activeOscRef.current.clear();
+  };
+  const cancelPlayback = () => {
     const p = playRef.current;
+    playRef.current = null;
     if (p) {
       window.clearInterval(p.timer);
       cancelAnimationFrame(p.raf);
-      playRef.current = null;
     }
-    if (seekTimerRef.current) {
-      window.clearTimeout(seekTimerRef.current);
-      seekTimerRef.current = null;
-    }
-    seekingRef.current = false;
+    silenceScheduled();
+  };
+  const stopPlay = (reset: boolean) => {
+    cancelPlayback();
     stopPreview();
-    activeOscRef.current.forEach((o) => {
-      try { o.stop(); } catch { /* already stopped */ }
-    });
-    activeOscRef.current.clear();
+    stopScrubAudition();
+    rulerRef.current = null;
     setPlaying(false);
     if (reset) {
       playStepRef.current = 0;
@@ -549,190 +501,129 @@ export function App() {
     }
   };
 
-  const startPlay = (fromStep: number) => {
+  const startPlay = (fromStep: number, lead = 0.02) => {
     const ctx = ensureAudio();
-    void ctx.resume();
-    stopPlay(false);
-    const secPerStep = 60 / project.bpm / STEPS_PER_BEAT;
-    const notesSnapshot = project.notes;
+    if (!ctx) return;
+    cancelPlayback();
+    const plan = makePlan(projectRef.current, loop, loopRange, fromStep, metroOn);
+    const level = playbackGain(plan);
     const state = {
-      startCtx: ctx.currentTime + 0.08,
-      startStep: fromStep,
-      secPerStep,
-      absScheduled: fromStep,
+      startCtx: ctx.currentTime + lead,
+      plan,
+      scheduled: plan.start,
+      resumeAt: plan.start,
       timer: 0,
       raf: 0,
     };
     playRef.current = state;
+    playStepRef.current = plan.start;
+    setPlayStep(plan.start);
+    const absoluteNow = () => plan.start + Math.max(0, ctx.currentTime - state.startCtx) / plan.secondsPerStep;
 
     const schedule = () => {
-      const cur = playRef.current;
-      if (!cur) return;
-      const horizon = cur.startStep + (ctx.currentTime + 0.18 - cur.startCtx) / cur.secPerStep;
-      const end = loop ? horizon : Math.min(horizon, TOTAL_STEPS);
-      let cursor = cur.absScheduled;
-      while (cursor < end) {
-        const base = Math.floor(cursor / TOTAL_STEPS) * TOTAL_STEPS;
-        const chunkEnd = Math.min(end, base + TOTAL_STEPS);
-        for (const n of notesSnapshot) {
-          if (loop && loopRange && (n.start < loopRange.start || n.start >= loopRange.end)) continue;
-          let occ = base + n.start;
-          if (occ < cursor) occ += TOTAL_STEPS;
-          if (occ >= cursor && occ < chunkEnd) {
-            const when = cur.startCtx + (occ - cur.startStep) * cur.secPerStep;
-            if (when >= ctx.currentTime - 0.05) {
-              tone(n.midi, n.cents, when, Math.max(0.08, n.duration * cur.secPerStep), 0.42);
-            }
-          }
-        }
-        if (metroOnRef.current) {
-          // one click per beat inside this chunk; bar starts accented
-          for (
-            let bs = Math.ceil(cursor / STEPS_PER_BEAT) * STEPS_PER_BEAT;
-            bs < chunkEnd;
-            bs += STEPS_PER_BEAT
-          ) {
-            const when = cur.startCtx + (bs - cur.startStep) * cur.secPerStep;
-            if (when >= ctx.currentTime - 0.05) {
-              metroClick(bs % (STEPS_PER_BEAT * BEATS_PER_BAR) === 0, when);
-            }
-          }
-        }
-        cursor = chunkEnd;
+      if (playRef.current !== state) return;
+      const now = absoluteNow();
+      if (!plan.loop && now >= plan.range.end) { stopPlay(true); return; }
+      // Do not replay missed history after a suspended/backgrounded tab.
+      if (state.scheduled < now - 0.05 / plan.secondsPerStep) {
+        silenceScheduled();
+        state.scheduled = now;
+        state.resumeAt = now;
       }
-      cur.absScheduled = end;
+      const horizon = plan.start + (ctx.currentTime + 0.18 - state.startCtx) / plan.secondsPerStep;
+      if (horizon <= state.scheduled) return;
+      for (const event of eventsIn(plan, state.scheduled, horizon, state.resumeAt)) {
+        const when = state.startCtx + (event.at - plan.start) * plan.secondsPerStep;
+        if (event.kind === "click") {
+          if (when >= ctx.currentTime - 0.01) metroClick(event.accent, Math.max(when, ctx.currentTime));
+        } else {
+          const until = state.startCtx + (event.end - plan.start) * plan.secondsPerStep;
+          const start = Math.max(when, ctx.currentTime);
+          if (until > start) tone(event.midi, event.cents, start, until - start, level);
+        }
+      }
+      state.scheduled = horizon;
     };
 
     const tick = () => {
-      const cur = playRef.current;
-      if (!cur) return;
-      let s = cur.startStep + (ctx.currentTime - cur.startCtx) / cur.secPerStep;
-      if (s < cur.startStep) s = cur.startStep;
-      if (loop && loopRange && s >= loopRange.end) {
-        startPlay(loopRange.start);
-        return;
-      }
-      if (loop) {
-        s = s % TOTAL_STEPS;
-      } else if (s >= TOTAL_STEPS) {
-        stopPlay(true);
-        return;
-      }
-      if (!seekingRef.current) {
-        playStepRef.current = s;
-        setPlayStep(s);
-      }
-      cur.raf = requestAnimationFrame(tick);
+      if (playRef.current !== state) return;
+      const now = absoluteNow();
+      if (!plan.loop && now >= plan.range.end) { stopPlay(true); return; }
+      const pos = positionAt(plan, now);
+      playStepRef.current = pos;
+      setPlayStep(pos);
+      state.raf = requestAnimationFrame(tick);
     };
-
     schedule();
     state.timer = window.setInterval(schedule, 25);
     state.raf = requestAnimationFrame(tick);
     setPlaying(true);
   };
 
+  // All playback-affecting changes use the same clock and applied plan.
+  // A memo-only edit does not interrupt playback.
+  useEffect(() => {
+    const p = playRef.current;
+    const ctx = actxRef.current;
+    if (!p || !ctx || rulerRef.current?.scrubbing) return;
+    const pos = positionAt(p.plan, p.plan.start + Math.max(0, ctx.currentTime - p.startCtx) / p.plan.secondsPerStep);
+    startPlay(pos);
+  }, [project.notes, project.bpm, loop, loopRange, metroOn]);
+
   const togglePlay = () => {
     if (playing) stopPlay(false);
-    else startPlay(playStepRef.current >= TOTAL_STEPS - 0.01 ? 0 : playStepRef.current);
+    else startPlay(playStepRef.current);
   };
 
-  // Seek bar / ruler scrub: move the playhead; while playing, restart from
-  // the new position once the scrub settles (debounced).
   const seekTo = (s: number) => {
     const v = clamp(s, 0, TOTAL_STEPS);
     playStepRef.current = v;
     setPlayStep(v);
-    if (playing) {
-      seekingRef.current = true;
-      if (seekTimerRef.current) window.clearTimeout(seekTimerRef.current);
-      seekTimerRef.current = window.setTimeout(() => {
-        seekTimerRef.current = null;
-        seekingRef.current = false;
-        startPlay(v);
-      }, 160);
-    }
+  };
+  const finishScrub = () => {
+    if (!rulerRef.current?.scrubbing) return;
+    rulerRef.current = null;
+    stopScrubAudition();
+    if (playing) startPlay(playStepRef.current);
   };
 
-  // stop playback when component unmounts
-  useEffect(() => () => stopPlay(true), []);
+  useEffect(() => {
+    const hide = () => {
+      if (document.visibilityState !== "hidden") return;
+      if (rulerRef.current?.scrubbing) stopPlay(false);
+      else { stopPreview(); stopScrubAudition(); }
+    };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      stopPlay(true);
+      const ctx = actxRef.current;
+      actxRef.current = null; masterRef.current = null;
+      if (ctx && ctx.state !== "closed") void ctx.close().catch(() => {});
+    };
+  }, []);
   useEffect(() => () => stopAutoScroll(), []);
 
-  // ---------- persistence ----------
-  const saveMut = useMutation({
-    mutationFn: async (p: Project) => await api.saveProject({ project: p }),
-    onSuccess: () => {
-      const t = new Date();
-      setSaveState(`保存済み ${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`);
-    },
-    onError: () => setSaveState("保存に失敗しました"),
-  });
-  const saveMutRef = useRef(saveMut);
-  saveMutRef.current = saveMut;
-
+  // ---------- view preferences ----------
   useEffect(() => {
-    if (query.data && !loadedRef.current) {
-      loadedRef.current = true;
-      setProject(query.data.project);
-      lastCommittedRef.current = query.data.project;
-      historyRef.current = { past: [], future: [] };
-      setHistState({ canUndo: false, canRedo: false });
-      setRollReady(true);
-      setSaveState(query.data.updatedAt ? "読み込み完了" : "新規プロジェクト");
-    }
-  }, [query.data]);
-
+    setViewSaveFailed(!persistView({ cellW, rowH, metro: metroOn, paletteMin, snapIdx, followPlay,
+      showLabels, scrubAudition, showMemos, loop, loopRange, volume }));
+  }, [cellW, rowH, metroOn, paletteMin, snapIdx, followPlay, showLabels, scrubAudition, showMemos, loop, loopRange, volume]);
   useEffect(() => {
-    if (!loadedRef.current) return;
-    setSaveState("未保存の変更あり");
-    const t = window.setTimeout(() => {
-      setSaveState("保存中…");
-      saveMutRef.current.mutate(project);
-    }, 900);
-    return () => window.clearTimeout(t);
-  }, [project]);
-
-  // Flush an unsaved edit before navigating away; localStorage writes synchronously.
-  useEffect(() => {
-    const flush = () => {
-      if (loadedRef.current) void api.saveProject({ project: projectRef.current }).catch(() => {
-        setSaveState("保存に失敗しました");
-      });
+    const flushScroll = () => { const sc = scrollRef.current; if (sc) persistView({ sl: sc.scrollLeft, st: sc.scrollTop }); };
+    window.addEventListener("pagehide", flushScroll);
+    return () => {
+      window.removeEventListener("pagehide", flushScroll);
+      if (scrollSaveTimerRef.current !== null) window.clearTimeout(scrollSaveTimerRef.current);
     };
-    window.addEventListener("pagehide", flush);
-    return () => window.removeEventListener("pagehide", flush);
   }, []);
-
-  // Undo history: coalesce rapid changes (a whole drag, typing) into one
-  // entry by committing 500ms after the project settles.
-  useEffect(() => {
-    if (!loadedRef.current || lastCommittedRef.current === null) return;
-    if (project === lastCommittedRef.current) return;
-    const t = window.setTimeout(commitHistory, 500);
-    return () => window.clearTimeout(t);
-  }, [project]);
-
-  // Persist zoom so the working view survives reloads (UX-08 context).
-  useEffect(() => {
-    persistView({ cellW, rowH });
-  }, [cellW, rowH]);
-
-  // Persist the metronome state and keep the playback scheduler's ref
-  // in sync (toggling mid-playback takes effect on the next chunk).
-  useEffect(() => {
-    metroOnRef.current = metroOn;
-    persistView({ metro: metroOn });
-  }, [metroOn]);
-
-  useEffect(() => {
-    persistView({ paletteMin });
-  }, [paletteMin]);
 
   // Restore the saved scroll position once the roll is mounted. With
   // no saved position, open on the usual working area (around middle
   // C, C4) — never at the very bottom of the now C-1…B8 range.
   useEffect(() => {
     if (!rollReady) return;
-    const v = loadView();
+    const v = initialView;
     const sc = scrollRef.current;
     if (!sc) return;
     sc.scrollLeft = v?.sl ?? 0;
@@ -815,7 +706,7 @@ export function App() {
     scrollSaveTimerRef.current = window.setTimeout(() => {
       scrollSaveTimerRef.current = null;
       const sc = scrollRef.current;
-      if (sc) persistView({ sl: sc.scrollLeft, st: sc.scrollTop });
+      if (sc) setViewSaveFailed(!persistView({ sl: sc.scrollLeft, st: sc.scrollTop }));
     }, 150);
   };
   const selectedNote = project.notes.find((n) => n.id === primaryId) ?? null;
@@ -830,7 +721,7 @@ export function App() {
   const gridW = TOTAL_STEPS * cellW;
   const gridH = ROWS * rowH;
   const divStep = SNAP_ITEMS[snapIdx]?.step ?? 1;
-  const snapEff = snapOn ? divStep : 0.25; // (none) = finest step grid for drags
+  const snapStep = snapOn ? divStep : 0;
 
   const updateNote = (id: string, patch: Partial<Note>) =>
     setProject((p) => ({ ...p, notes: p.notes.map((n) => (n.id === id ? { ...n, ...patch } : n)) }));
@@ -874,7 +765,8 @@ export function App() {
   const centPressStart = (e: ReactPointerEvent<HTMLButtonElement>) => {
     const n = selectedNote;
     if (!n) return;
-    centGestureRef.current = true;
+    if (centGestureRef.current !== null || (e.pointerType === "mouse" && e.button !== 0)) return;
+    centGestureRef.current = e.pointerId;
     setCentPopClick(false);
     setCentPopOpen(true);
     updateCentHi(centAtPoint(e.clientX, e.clientY));
@@ -882,7 +774,7 @@ export function App() {
     startPreview(n.midi, n.cents);
   };
   const centPressMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (!centGestureRef.current) return;
+    if (centGestureRef.current !== e.pointerId) return;
     const n = selectedNote;
     const v = centAtPoint(e.clientX, e.clientY);
     if (v !== centHiRef.current) {
@@ -891,14 +783,14 @@ export function App() {
       if (n && v !== null) updatePreview(n.midi, v);
     }
   };
-  const centPressEnd = () => {
-    if (!centGestureRef.current) return;
-    centGestureRef.current = false;
+  const centPressEnd = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (centGestureRef.current !== e.pointerId) return;
+    centGestureRef.current = null;
     // The click event that follows this pointerup belongs to the
     // gesture; the button's onClick must ignore it (it only serves
     // keyboard / no-pointer activation).
     centSuppressClickRef.current = Date.now();
-    const v = centHiRef.current;
+    const v = e.type === "pointerup" ? centAtPoint(e.clientX, e.clientY) : null;
     updateCentHi(null);
     setCentPopOpen(false);
     stopPreview();
@@ -908,7 +800,8 @@ export function App() {
   };
   const commitCentDraft = () => {
     const v = Math.round(Number(centDraft));
-    if (Number.isFinite(v)) applyCents(clamp(v, -100, 100));
+    if (!centCancelRef.current && centDraft.trim() && Number.isFinite(v)) applyCents(clamp(v, -100, 100));
+    centCancelRef.current = false;
     setCentEditingId(null);
   };
   const deleteSelected = () => {
@@ -921,54 +814,14 @@ export function App() {
   };
 
   // ---------- undo / redo ----------
-  const syncHistState = () =>
-    setHistState({
-      canUndo: historyRef.current.past.length > 0,
-      canRedo: historyRef.current.future.length > 0,
-    });
-  const commitHistory = () => {
-    const last = lastCommittedRef.current;
-    const cur = projectRef.current;
-    if (!last || cur === last) return;
-    historyRef.current.past.push(last);
-    if (historyRef.current.past.length > 100) historyRef.current.past.shift();
-    historyRef.current.future = [];
-    lastCommittedRef.current = cur;
-    syncHistState();
-  };
   const pruneSelectionTo = (p: Project) => {
     setSelectedIds((ids) => ids.filter((id) => p.notes.some((n) => n.id === id)));
     setPrimaryId((cur) => (cur && p.notes.some((n) => n.id === cur) ? cur : null));
     setSelectedTextId((cur) => (cur && p.texts.some((t) => t.id === cur) ? cur : null));
     setNoteMenuId(null);
   };
-  const undo = () => {
-    commitHistory(); // flush a just-finished edit so it becomes redoable
-    const prev = historyRef.current.past.pop();
-    if (!prev) {
-      syncHistState();
-      return;
-    }
-    const cur = lastCommittedRef.current;
-    if (cur) historyRef.current.future.push(cur);
-    lastCommittedRef.current = prev;
-    setProject(prev);
-    pruneSelectionTo(prev);
-    syncHistState();
-  };
-  const redo = () => {
-    const next = historyRef.current.future.pop();
-    if (!next) {
-      syncHistState();
-      return;
-    }
-    const cur = lastCommittedRef.current;
-    if (cur) historyRef.current.past.push(cur);
-    lastCommittedRef.current = next;
-    setProject(next);
-    pruneSelectionTo(next);
-    syncHistState();
-  };
+  const undo = () => { const p=undoProject(); if (p) pruneSelectionTo(p); };
+  const redo = () => { const p=redoProject(); if (p) pruneSelectionTo(p); };
 
   // ---------- copy / paste ----------
   const copyNotes = (ids: string[]) => {
@@ -976,60 +829,39 @@ export function App() {
       .filter((n) => ids.includes(n.id))
       .map((n) => ({ midi: n.midi, start: n.start, duration: n.duration, cents: n.cents }));
     if (items.length === 0) return;
-    clipboardRef.current = { items, minStart: Math.min(...items.map((i) => i.start)) };
+    clipboardRef.current = items;
     setHasClipboard(true);
   };
-  const placeCopies = (items: Omit<Note, "id">[], minStart: number, anchor: number) => {
-    const fresh: Note[] = items.map((it) => {
-      const start = clamp(anchor + (it.start - minStart), 0, TOTAL_STEPS - 1);
-      return {
-        id: uid(),
-        midi: it.midi,
-        start,
-        duration: Math.min(it.duration, TOTAL_STEPS - start),
-        cents: it.cents,
-      };
-    });
-    if (fresh.length === 0) return;
-    setProject((p) => ({ ...p, notes: [...p.notes, ...fresh] }));
-    setSelectedIds(fresh.map((n) => n.id));
+  const placeCopies = (items: Omit<Note, "id">[], anchor: number, step = 0) => {
+    const copies = fitCopies(items, anchor, step);
+    if (!copies) return;
+    const fresh: Note[] = copies.map(n => ({ ...n, id: uid() }));
+    setProject(p => ({ ...p, notes: [...p.notes, ...fresh] }));
+    setSelectedIds(fresh.map(n => n.id));
     setPrimaryId(fresh[0]?.id ?? null);
     setSelectedTextId(null);
   };
   const pasteNotes = () => {
     const clip = clipboardRef.current;
-    if (!clip) return;
-    const anchor = clamp(Math.floor(playStepRef.current / snapEff) * snapEff, 0, TOTAL_STEPS - 1);
-    placeCopies(clip.items, clip.minStart, anchor);
+    if (clip) placeCopies(clip, playStepRef.current, snapStep);
   };
   const duplicateSelected = () => {
-    const items = project.notes
-      .filter((n) => selectedIds.includes(n.id))
-      .map((n) => ({ midi: n.midi, start: n.start, duration: n.duration, cents: n.cents }));
-    if (items.length === 0) return;
-    const minStart = Math.min(...items.map((i) => i.start));
-    const maxEnd = Math.max(...items.map((i) => i.start + i.duration));
-    placeCopies(items, minStart, clamp(maxEnd, 0, TOTAL_STEPS - 1));
+    const items = project.notes.filter(n => selectedIds.includes(n.id));
+    if (items.length) placeCopies(items, Math.max(...items.map(n => n.start + n.duration)));
   };
 
   // ---------- selection transforms / view helpers ----------
   const transposeSelected = (delta: number) => {
-    if (selectedIds.length === 0) return;
-    setProject((p) => ({
-      ...p,
-      notes: p.notes.map((n) =>
-        selectedIds.includes(n.id) ? { ...n, midi: clamp(n.midi + delta, BOTTOM_MIDI, TOP_MIDI) } : n,
-      ),
-    }));
+    setProject(p => {
+      const notes = translateSelected(p.notes, selectedIds, 0, delta);
+      return notes === p.notes ? p : { ...p, notes };
+    });
   };
   const nudgeSelected = (dir: 1 | -1) => {
-    if (selectedIds.length === 0) return;
-    setProject((p) => ({
-      ...p,
-      notes: p.notes.map((n) =>
-        selectedIds.includes(n.id) ? { ...n, start: clamp(n.start + dir * snapEff, 0, TOTAL_STEPS - n.duration) } : n,
-      ),
-    }));
+    setProject(p => {
+      const notes = translateSelected(p.notes, selectedIds, dir * (snapStep || FREE_NUDGE), 0);
+      return notes === p.notes ? p : { ...p, notes };
+    });
   };
   // ---------- magnet = quantize: press-and-drag list (FL labels) ----------
   // The magnet IS the quantize control — the same press-and-drag
@@ -1043,23 +875,7 @@ export function App() {
   const applySnapItem = (idx: number) => {
     setSnapIdx(idx);
     const step = SNAP_ITEMS[idx]?.step ?? 0;
-    if (idx > 0 && step > 0 && selectedIds.length > 0) {
-      setProject((p) => ({
-        ...p,
-        notes: p.notes.map((n) =>
-          selectedIds.includes(n.id)
-            ? {
-                ...n,
-                start: clamp(
-                  Math.round((Math.round(n.start / step) * step) * 10000) / 10000,
-                  0,
-                  TOTAL_STEPS - 1,
-                ),
-              }
-            : n,
-        ),
-      }));
-    }
+    if (step > 0 && selectedIds.length) setProject(p => ({ ...p, notes: quantizeSelected(p.notes, selectedIds, step) }));
   };
   const updateMagnetHi = (v: number | null) => {
     magnetHiRef.current = v;
@@ -1089,31 +905,32 @@ export function App() {
     setMagnetPopOpen(true);
   };
   const magnetPressStart = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    magnetGestureRef.current = true;
+    if (magnetGestureRef.current !== null || (e.pointerType === "mouse" && e.button !== 0)) return;
+    magnetGestureRef.current = e.pointerId;
     setMagnetPopClick(false);
     openMagnetList();
     updateMagnetHi(magnetAtPoint(e.clientX, e.clientY));
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* noop */ }
   };
   const magnetPressMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (!magnetGestureRef.current) return;
+    if (magnetGestureRef.current !== e.pointerId) return;
     const v = magnetAtPoint(e.clientX, e.clientY);
     if (v !== magnetHiRef.current) updateMagnetHi(v);
   };
-  const magnetPressEnd = () => {
-    if (!magnetGestureRef.current) return;
-    magnetGestureRef.current = false;
+  const magnetPressEnd = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (magnetGestureRef.current !== e.pointerId) return;
+    magnetGestureRef.current = null;
     magnetSuppressClickRef.current = Date.now();
-    const v = magnetHiRef.current;
+    const v = e.type === "pointerup" ? magnetAtPoint(e.clientX, e.clientY) : null;
     updateMagnetHi(null);
     setMagnetPopOpen(false);
     // No highlight (plain tap, or released outside the list) keeps the
     // current interval untouched.
     if (v !== null) applySnapItem(v);
   };
-  const magnetClick = () => {
+  const magnetClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
     // Click-mode (keyboard / no-drag mouse): toggle the clickable list.
-    if (Date.now() - magnetSuppressClickRef.current < 600) {
+    if (e.detail !== 0 && Date.now() - magnetSuppressClickRef.current < 600) {
       magnetSuppressClickRef.current = 0;
       return;
     }
@@ -1127,6 +944,25 @@ export function App() {
     }
   };
 
+  const pendingViewScrollRef = useRef<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const target = pendingViewScrollRef.current, sc = scrollRef.current;
+    if (!target || !sc) return;
+    pendingViewScrollRef.current = null;
+    sc.scrollLeft = target.left;
+    sc.scrollTop = target.top;
+  }, [cellW, rowH]);
+  const applyView = (w: number, h: number, left: number, top: number) => {
+    const target = { left: Math.max(0, left), top: Math.max(0, top) };
+    if (w === cellW && h === rowH) {
+      const sc = scrollRef.current;
+      if (sc) { sc.scrollLeft = target.left; sc.scrollTop = target.top; }
+      return;
+    }
+    pendingViewScrollRef.current = target;
+    setCellW(w);
+    setRowH(h);
+  };
   const scrollToStep = (step: number, midiCenter?: number) => {
     const sc = scrollRef.current;
     if (!sc) return;
@@ -1138,8 +974,8 @@ export function App() {
   const zoomToFit = () => {
     const sc = scrollRef.current;
     if (!sc) return;
-    const viewW = Math.max(120, sc.clientWidth - KEY_W - 8);
-    const viewH = Math.max(120, sc.clientHeight - RULER_H - 8);
+    const viewW = Math.max(1, sc.clientWidth - KEY_W - 8);
+    const viewH = Math.max(1, sc.clientHeight - RULER_H - 8);
     const ns = project.notes;
     const s0 = ns.length ? Math.min(...ns.map((n) => n.start)) : 0;
     const s1 = ns.length ? Math.max(...ns.map((n) => n.start + n.duration)) : TOTAL_STEPS;
@@ -1147,75 +983,32 @@ export function App() {
     const mHi = ns.length ? Math.max(...ns.map((n) => n.midi)) : TOP_MIDI;
     const nw = clamp(viewW / Math.max(1, s1 - s0), CELL_MIN, CELL_MAX);
     const nh = clamp(viewH / Math.max(1, mHi - mLo + 1), ROW_MIN, ROW_MAX);
-    setCellW(nw);
-    setRowH(nh);
-    window.setTimeout(() => {
-      const sc2 = scrollRef.current;
-      if (!sc2) return;
-      sc2.scrollLeft = Math.max(0, s0 * nw - 4);
-      sc2.scrollTop = Math.max(0, (TOP_MIDI - mHi) * nh - 4);
-    }, 60);
+    applyView(nw, nh, s0 * nw - 4, (TOP_MIDI - mHi) * nh - 4);
   };
   const resetView = () => {
-    setCellW(18);
-    setRowH(20);
-    window.setTimeout(() => scrollToStep(0, 60), 60);
+    const height = scrollRef.current?.clientHeight ?? 0;
+    applyView(18, 20, 0, (TOP_MIDI - 60) * 20 - height / 2 + RULER_H);
   };
 
   // Loop ranges are created from an explicit control (the … menu), never
   // from a hidden gesture: one bar starting at the playhead's bar. The
   // edges are then adjusted with the ruler handles or menu steppers.
   const createLoopAtPlayhead = () => {
-    const start = clamp(Math.floor(playStepRef.current / 16) * 16, 0, TOTAL_STEPS - 16);
-    setLoopRange({ start, end: start + 16 });
+    const start = clamp(Math.floor(playStepRef.current / STEPS_PER_BAR) * STEPS_PER_BAR, 0, TOTAL_STEPS - STEPS_PER_BAR);
+    setLoopRange({ start, end: start + STEPS_PER_BAR });
     setLoop(true);
   };
 
   // ---------- MIDI export ----------
-  // Standard MIDI File (format 0). Cents are written as pitch-bend
-  // events (default bend range ±200¢ assumed); overlapping notes with
-  // different cents on the single channel can interfere — see help.
   const exportMidi = () => {
-    const TPQ = 480;
-    const stepTicks = TPQ / STEPS_PER_BEAT;
-    type Ev = { tick: number; order: number; bytes: number[] };
-    const evs: Ev[] = [];
-    const vlq = (v: number): number[] => {
-      const out = [v & 0x7f];
-      v >>= 7;
-      while (v > 0) {
-        out.unshift((v & 0x7f) | 0x80);
-        v >>= 7;
-      }
-      return out;
-    };
-    const usPerQuarter = Math.round(60000000 / project.bpm);
-    evs.push({ tick: 0, order: 0, bytes: [0xff, 0x51, 0x03, (usPerQuarter >> 16) & 0xff, (usPerQuarter >> 8) & 0xff, usPerQuarter & 0xff] });
-    for (const n of project.notes) {
-      const t0 = Math.round(n.start * stepTicks);
-      const t1 = Math.round((n.start + n.duration) * stepTicks);
-      if (n.cents !== 0) {
-        const bend = clamp(Math.round(8192 + (n.cents / 200) * 8192), 0, 16383);
-        evs.push({ tick: t0, order: 1, bytes: [0xe0, bend & 0x7f, (bend >> 7) & 0x7f] });
-      }
-      evs.push({ tick: t0, order: 2, bytes: [0x90, n.midi, 100] });
-      evs.push({ tick: t1, order: 0, bytes: [0x80, n.midi, 0] });
-      if (n.cents !== 0) evs.push({ tick: t1, order: 3, bytes: [0xe0, 0x00, 0x40] });
+    let bytes: Uint8Array;
+    try {
+      bytes = encodeMidi(project);
+    } catch (error) {
+      // Export failure does not change the editable project or its saved data.
+      window.alert(error instanceof Error ? error.message : "MIDI書き出しに失敗しました。");
+      return;
     }
-    evs.sort((a, b) => a.tick - b.tick || a.order - b.order);
-    const track: number[] = [];
-    let last = 0;
-    for (const ev of evs) {
-      track.push(...vlq(Math.max(0, ev.tick - last)), ...ev.bytes);
-      last = ev.tick;
-    }
-    track.push(0x00, 0xff, 0x2f, 0x00);
-    const bytes = new Uint8Array([
-      0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 0, 0, 1, (TPQ >> 8) & 0xff, TPQ & 0xff,
-      0x4d, 0x54, 0x72, 0x6b,
-      (track.length >>> 24) & 0xff, (track.length >>> 16) & 0xff, (track.length >>> 8) & 0xff, track.length & 0xff,
-      ...track,
-    ]);
     const url = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: "audio/midi" }));
     const a = document.createElement("a");
     a.href = url;
@@ -1234,6 +1027,10 @@ export function App() {
     );
   };
   const liveSelIds = selRect ? notesInRect(selRect).map((n) => n.id) : null;
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const liveSet = new Set(liveSelIds ?? []);
+  const scrubSet = useMemo(() => new Set(scrubIds), [scrubIds]);
+  const strokePoints = useMemo(() => new Map(project.strokes.map(stroke => [stroke.id, stroke.points.map(pt => `${Math.max(0, pt.x * STEPS_PER_BEAT * cellW)},${(TOP_MIDI + 1 - pt.y) * rowH}`).join(" ")])), [project.strokes, cellW, rowH]);
 
   const posFromClient = (clientX: number, clientY: number) => {
     const rect = gridRef.current?.getBoundingClientRect();
@@ -1273,9 +1070,10 @@ export function App() {
     });
   };
 
-  const createNoteAt = (midi: number, stepFloat: number): Note => {
-    const start = clamp(Math.floor(stepFloat / snapEff) * snapEff, 0, TOTAL_STEPS - 1);
-    const n: Note = { id: uid(), midi, start, duration: STEPS_PER_BEAT, cents: 0 };
+  const createNoteAt = (midi: number, stepFloat: number, dragEnd?: number): Note => {
+    const geometry = createGeometry(midi, stepFloat, snapStep);
+    const duration = dragEnd === undefined ? geometry.duration : resizeDuration(geometry.start, dragEnd, snapStep) ?? geometry.duration;
+    const n: Note = { id: uid(), ...geometry, duration, cents: 0 };
     setProject((p) => ({ ...p, notes: [...p.notes, n] }));
     setSelectedIds([n.id]);
     setPrimaryId(n.id);
@@ -1292,6 +1090,8 @@ export function App() {
   };
   const beginSelect = (x0: number, y0: number) => {
     stopPreview();
+    tapCandidateRef.current = null;
+    completedTapRef.current = null;
     dragRef.current = { kind: "select", x0, y0 };
     setSelRect({ x0, y0, x1: x0, y1: y0 });
   };
@@ -1315,23 +1115,22 @@ export function App() {
   // note, or half-erased item is left behind.
   const takeDragSnapshot = () => {
     if (!dragSnapshotRef.current) {
-      dragSnapshotRef.current = {
-        project: projectRef.current,
-        selectedIds: [...selectedIds],
-        primaryId,
-      };
+      beginEdit("gesture");
+      dragSnapshotRef.current = { selectedIds: [...selectedIds], primaryId, selectedTextId };
     }
   };
   const cancelDragForPan = () => {
     const snap = dragSnapshotRef.current;
-    if (snap && snap.project !== projectRef.current) {
-      setProject(snap.project);
-      setSelectedIds(snap.selectedIds.filter((id) => snap.project.notes.some((n) => n.id === id)));
-      setPrimaryId(
-        snap.primaryId && snap.project.notes.some((n) => n.id === snap.primaryId) ? snap.primaryId : null,
-      );
+    if (snap) {
+      finishEdit("gesture", false);
+      setSelectedIds(snap.selectedIds);
+      setPrimaryId(snap.primaryId);
+      setSelectedTextId(snap.selectedTextId);
     }
     dragSnapshotRef.current = null;
+    tapCandidateRef.current = null;
+    completedTapRef.current = null;
+    pressStartRef.current = null;
     dragRef.current = null;
     strokeRef.current = null;
     setCurrentStroke(null);
@@ -1437,13 +1236,14 @@ export function App() {
   // can mistake a parallel pan for a pinch. Classify the latest pair once
   // per animation frame; discard callbacks from a finished gesture.
   const gestureFrameRef = useRef<number | null>(null);
-  const queuePinchMove = (points: Map<number, { x: number; y: number }>) => {
+  const queuePinchMove = () => {
     if (gestureFrameRef.current !== null) return;
     const gesture = pinchRef.current;
     gestureFrameRef.current = requestAnimationFrame(() => {
       gestureFrameRef.current = null;
-      if (!gesture || gesture !== pinchRef.current || points.size < 2) return;
-      const [a, b] = [...points.values()];
+      const pair = pinchPairRef.current;
+      if (!gesture || gesture !== pinchRef.current || !pair) return;
+      const a = pointersRef.current.get(pair[0]), b = pointersRef.current.get(pair[1]);
       if (a && b) applyPinchMove(a, b);
     });
   };
@@ -1451,42 +1251,69 @@ export function App() {
     if (gestureFrameRef.current !== null) cancelAnimationFrame(gestureFrameRef.current);
   }, []);
 
+  // One pointer lifetime for the complete roll, including keys and memo overlays.
+  const registerRollPointer = (e: React.PointerEvent, capture: HTMLElement): boolean => {
+    if (e.pointerType === "mouse" && e.button !== 0) return false;
+    const points = pointersRef.current;
+    if (points.has(e.pointerId)) return false;
+    points.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { capture.setPointerCapture(e.pointerId); } catch { /* window fallback */ }
+    if (suppressRollRef.current) return false;
+    if (points.size === 1) return true;
+    if (points.size === 2) {
+      const ids = [...points.keys()];
+      const a = ids[0], b = ids[1];
+      if (a === undefined || b === undefined) return false;
+      cancelDragForPan();
+      keyDragRef.current = null;
+      pinchPairRef.current = [a, b];
+      beginPinch(points.get(a)!, points.get(b)!);
+    }
+    return false;
+  };
+  const trackRollPointer = (e: React.PointerEvent): boolean => {
+    const point = pointersRef.current.get(e.pointerId);
+    if (!point) return false;
+    point.x = e.clientX;
+    point.y = e.clientY;
+    if (pinchPairRef.current) {
+      if (pinchPairRef.current.includes(e.pointerId)) queuePinchMove();
+      return false;
+    }
+    return !suppressRollRef.current && pointersRef.current.size === 1;
+  };
+  const endRollPointer = (id: number): boolean => {
+    const points = pointersRef.current;
+    if (!points.has(id)) return false;
+    const pair = pinchPairRef.current;
+    const single = !pair && !suppressRollRef.current && points.size === 1;
+    points.delete(id);
+    if (pair?.includes(id)) {
+      pinchPairRef.current = null;
+      panRef.current = null;
+      pinchRef.current = null;
+      suppressRollRef.current = points.size > 0;
+    }
+    if (!points.size) {
+      suppressRollRef.current = false;
+      pressStartRef.current = null;
+    }
+    return single;
+  };
+
   // ---------- grid pointer handlers ----------
   const onGridDown = (e: React.PointerEvent) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (!registerRollPointer(e, e.currentTarget as HTMLElement)) return;
     if (editingTextId) setEditingTextId(null);
     setNoteMenuId(null);
     lastPointerRef.current = { x: e.clientX, y: e.clientY };
 
-    // Track pointers for the two-finger pan gesture. With exactly one
-    // active pointer this falls straight through to the tool logic below
-    // — a lone finger can never be mistaken for a pan.
-    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointersRef.current.size === 1) {
-      panRef.current = null;
-      deadPointersRef.current.delete(e.pointerId);
-    } else if (pointersRef.current.size === 2) {
-      // second finger down: cancel any in-progress drag (reverting its
-      // partial edit) and start a pinch/pan gesture from here on
-      const pts = [...pointersRef.current.values()];
-      const a = pts[0] ?? { x: 0, y: 0 };
-      const b = pts[1] ?? a;
-      cancelDragForPan();
-      beginPinch(a, b);
-      try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
-      return;
-    } else {
-      // third or later finger: ignore it entirely
-      deadPointersRef.current.add(e.pointerId);
-      return;
-    }
-    if (deadPointersRef.current.has(e.pointerId)) return;
-
     const pos = posFromClient(e.clientX, e.clientY);
     if (!pos) return;
-    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
     pressTokenRef.current += 1;
     pressStartRef.current = { x: e.clientX, y: e.clientY };
+    tapCandidateRef.current = null;
+    if (tool !== "note" && tool !== "select") completedTapRef.current = null;
 
     if (tool === "hand") {
       // explicit one-finger pan mode (alternative to two-finger pan)
@@ -1500,39 +1327,17 @@ export function App() {
       return;
     }
     if (tool === "select") {
-      // Select-tool double-tap: on empty space it PLACES a note, on an
-      // existing note it DELETES that note. The first tap of the pair
-      // behaves exactly like a normal single tap (select / deselect,
-      // no added delay); when the second tap lands, its effect simply
-      // supersedes the first tap's selection — nothing is left in a
-      // half state either way.
-      const hit = [...project.notes].reverse().find(
+      const hit = [...projectRef.current.notes].reverse().find(
         (n) => pos.midi === n.midi && pos.stepFloat >= n.start && pos.stepFloat < n.start + n.duration,
       );
-      const now = performance.now();
-      const lastSel = selTapRef.current;
-      if (
-        lastSel &&
-        now - lastSel.time < 350 &&
-        Math.hypot(pos.x - lastSel.x, pos.y - lastSel.y) < 28
-      ) {
-        selTapRef.current = null;
-        dragRef.current = null;
-        if (hit) {
-          deleteNote(hit.id);
-        } else {
-          createNoteAt(pos.midi, pos.stepFloat);
-        }
-        return;
-      }
-      selTapRef.current = { time: now, x: pos.x, y: pos.y };
+      tapCandidateRef.current = { tool, x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
       // drag immediately draws the range-selection rectangle
       dragRef.current = { kind: "select", x0: pos.x, y0: pos.y };
       setSelRect({ x0: pos.x, y0: pos.y, x1: pos.x, y1: pos.y });
       return;
     }
     if (tool === "pen") {
-      const s: Stroke = { id: uid(), color: memoColor, width: 2.2, points: [{ x: Math.max(0, pos.beats), y: pos.pitchFloat }] };
+      const s: Stroke = { id: uid(), color: memoColor, width: 2.2, points: [{ x: clamp(pos.beats, 0, TOTAL_BARS * BEATS_PER_BAR), y: clamp(pos.pitchFloat, BOTTOM_MIDI, TOP_MIDI + 1) }] };
       strokeRef.current = s;
       setCurrentStroke(s);
       dragRef.current = { kind: "pen" };
@@ -1546,7 +1351,7 @@ export function App() {
     }
     if (tool === "text") {
       takeDragSnapshot();
-      const t: TextMemo = { id: uid(), x: Math.max(0, pos.beats), y: pos.pitchFloat, text: "", color: memoColor, size: 14 };
+      const t: TextMemo = { id: uid(), x: clamp(pos.beats, 0, TOTAL_BARS * BEATS_PER_BAR), y: clamp(pos.pitchFloat, BOTTOM_MIDI, TOP_MIDI + 1), text: "", color: memoColor, size: 14 };
       setProject((p) => ({ ...p, texts: [...p.texts, t] }));
       setSelectedTextId(t.id);
       setSelectedIds([]);
@@ -1558,24 +1363,7 @@ export function App() {
       (n) => pos.midi === n.midi && pos.stepFloat >= n.start && pos.stepFloat < n.start + n.duration,
     );
 
-    // double-tap on a note opens its menu
-    const now = performance.now();
-    const lastTap = lastTapRef.current;
-    if (
-      hit &&
-      lastTap &&
-      now - lastTap.time < 350 &&
-      Math.hypot(pos.x - lastTap.x, pos.y - lastTap.y) < 28
-    ) {
-      lastTapRef.current = null;
-      setSelectedIds([hit.id]);
-      setPrimaryId(hit.id);
-      setSelectedTextId(null);
-      setNoteMenuId(hit.id);
-      dragRef.current = null;
-      return;
-    }
-    lastTapRef.current = { time: now, x: pos.x, y: pos.y };
+    tapCandidateRef.current = { tool: "note", x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
 
     if (hit) {
       if (!selectedIds.includes(hit.id)) setSelectedIds([hit.id]);
@@ -1593,8 +1381,7 @@ export function App() {
         const groupIds =
           selectedIds.includes(hit.id) && selectedIds.length > 1 ? selectedIds : [hit.id];
         const group = project.notes
-          .filter((n) => groupIds.includes(n.id))
-          .map((n) => ({ id: n.id, start: n.start, midi: n.midi }));
+          .filter((n) => groupIds.includes(n.id));
         dragRef.current = {
           kind: "move",
           id: hit.id,
@@ -1602,8 +1389,6 @@ export function App() {
           offPitch: pos.pitchFloat - hit.midi,
           x0: pos.x,
           y0: pos.y,
-          origStart: hit.start,
-          origMidi: hit.midi,
           lastDS: 0,
           lastDM: 0,
           group,
@@ -1643,10 +1428,11 @@ export function App() {
     if (drag.kind === "pen" && strokeRef.current) {
       // A stroke lives in the grid only: dragging across the piano-key
       // column clamps to the grid origin instead of drawing over it.
-      const bx = Math.max(0, pos.beats);
+      const bx = clamp(pos.beats, 0, TOTAL_BARS * BEATS_PER_BAR);
+      const by = clamp(pos.pitchFloat, BOTTOM_MIDI, TOP_MIDI + 1);
       const last = strokeRef.current.points[strokeRef.current.points.length - 1];
-      if (last && Math.hypot(bx - last.x, pos.pitchFloat - last.y) < 0.03) return;
-      const s = { ...strokeRef.current, points: [...strokeRef.current.points, { x: bx, y: pos.pitchFloat }] };
+      if (last && Math.hypot(bx - last.x, by - last.y) < 0.03) return;
+      const s = { ...strokeRef.current, points: [...strokeRef.current.points, { x: bx, y: by }] };
       strokeRef.current = s;
       setCurrentStroke(s);
       return;
@@ -1658,7 +1444,7 @@ export function App() {
     if (drag.kind === "pending") {
       if (Math.hypot(pos.x - drag.x, pos.y - drag.y) > MOVE_THRESHOLD) {
         clearLongPress();
-        const n = createNoteAt(drag.midi, drag.stepFloat);
+        const n = createNoteAt(drag.midi, drag.stepFloat, pos.stepFloat);
         dragRef.current = { kind: "resize", id: n.id };
       }
       return;
@@ -1669,10 +1455,11 @@ export function App() {
     }
     if (drag.kind === "move") {
       if (Math.hypot(pos.x - drag.x0, pos.y - drag.y0) > MOVE_THRESHOLD) clearLongPress();
-      const targetStart = clamp(Math.round((pos.stepFloat - drag.offStep) / snapEff) * snapEff, 0, TOTAL_STEPS - 1);
-      const targetMidi = clamp(Math.round(pos.pitchFloat - drag.offPitch), BOTTOM_MIDI, TOP_MIDI);
-      const dS = targetStart - drag.origStart;
-      const dM = targetMidi - drag.origMidi;
+      const anchor = drag.group.find(n => n.id === drag.id);
+      if (!anchor) return;
+      const delta = dragDelta(drag.group, anchor, pos.stepFloat - drag.offStep, pos.pitchFloat - drag.offPitch, snapStep);
+      const dS = delta.time, dM = delta.pitch;
+      const targetStart = anchor.start + dS, targetMidi = anchor.midi + dM;
       if (dS === drag.lastDS && dM === drag.lastDM) return;
       const prevDM = drag.lastDM;
       drag.lastDS = dS;
@@ -1685,8 +1472,8 @@ export function App() {
           if (!g) return n;
           return {
             ...n,
-            start: clamp(g.start + dS, 0, TOTAL_STEPS - 1),
-            midi: clamp(g.midi + dM, BOTTOM_MIDI, TOP_MIDI),
+            start: Math.max(0, g.start + dS),
+            midi: g.midi + dM,
           };
         }),
       }));
@@ -1702,15 +1489,15 @@ export function App() {
       return;
     }
     if (drag.kind === "resize") {
-      const cur = project.notes.find((n) => n.id === drag.id);
+      const cur = projectRef.current.notes.find((n) => n.id === drag.id);
       if (!cur) return;
-      const end = clamp(Math.ceil(pos.stepFloat / snapEff) * snapEff, cur.start + snapEff, TOTAL_STEPS);
-      if (end - cur.start !== cur.duration) {
-        updateNote(drag.id, { duration: end - cur.start });
+      const duration = resizeDuration(cur.start, pos.stepFloat, snapStep);
+      if (duration !== null && duration !== cur.duration) {
+        updateNote(drag.id, { duration });
         setDragTip({
           x: cur.start * cellW,
           y: (TOP_MIDI - cur.midi) * rowH,
-          text: `${noteName(cur.midi)} ・ 長さ${fmtBeats(end - cur.start)}拍`,
+          text: `${noteName(cur.midi)} ・ 長さ${fmtBeats(duration)}拍`,
         });
       }
       return;
@@ -1719,7 +1506,7 @@ export function App() {
       setProject((p) => ({
         ...p,
         texts: p.texts.map((t) =>
-          t.id === drag.id ? { ...t, x: Math.max(0, pos.beats - drag.offX), y: pos.pitchFloat - drag.offY } : t,
+          t.id === drag.id ? { ...t, x: clamp(pos.beats - drag.offX, 0, TOTAL_BARS * BEATS_PER_BAR), y: clamp(pos.pitchFloat - drag.offY, BOTTOM_MIDI, TOP_MIDI + 1) } : t,
         ),
       }));
     }
@@ -1730,13 +1517,15 @@ export function App() {
   // visible roll, keep scrolling that way (faster the closer to the edge,
   // like a typical DAW) and re-apply the drag so the note / selection /
   // stroke follows into the newly revealed area.
+  const applyDragRef = useRef(applyDrag);
+  applyDragRef.current = applyDrag;
   const edgeSpeed = (over: number) =>
     Math.min(18, 2 + Math.round((clamp(over, 0, EDGE_PX) / EDGE_PX) * 16));
 
   const startAutoScroll = () => {
     if (autoScrollRef.current !== null) return;
     const tick = () => {
-      autoScrollRef.current = requestAnimationFrame(tick);
+      autoScrollRef.current = null;
       const sc = scrollRef.current;
       const lp = lastPointerRef.current;
       if (!sc || !lp || !dragRef.current || panRef.current) return;
@@ -1750,9 +1539,12 @@ export function App() {
       if (lp.x < leftEdge + EDGE_PX) dx = -edgeSpeed(leftEdge + EDGE_PX - lp.x);
       else if (lp.x > r.right - EDGE_PX) dx = edgeSpeed(lp.x - (r.right - EDGE_PX));
       if (dx === 0 && dy === 0) return;
+      const x = sc.scrollLeft, y = sc.scrollTop;
       sc.scrollLeft += dx;
       sc.scrollTop += dy;
-      applyDrag(lp.x, lp.y);
+      if (x === sc.scrollLeft && y === sc.scrollTop) return;
+      applyDragRef.current(lp.x, lp.y);
+      autoScrollRef.current = requestAnimationFrame(tick);
     };
     autoScrollRef.current = requestAnimationFrame(tick);
   };
@@ -1765,57 +1557,58 @@ export function App() {
   };
 
   const onGridMove = (e: React.PointerEvent) => {
+    if (!trackRollPointer(e)) return;
     lastPointerRef.current = { x: e.clientX, y: e.clientY };
-    // Shared long-press rule: a long press only counts while the pointer
-    // stays (nearly) still. Moving past the threshold from the press
-    // point cancels every pending long-press immediately, so a drag in
-    // progress can never be reinterpreted as a long-press gesture.
     const ps = pressStartRef.current;
     if (ps && Math.hypot(e.clientX - ps.x, e.clientY - ps.y) > MOVE_THRESHOLD) {
       clearLongPress();
-    }
-    const tracked = pointersRef.current.get(e.pointerId);
-    if (tracked) {
-      tracked.x = e.clientX;
-      tracked.y = e.clientY;
-    }
-    // two-finger gesture: pinch-zoom (single locked axis) or pan,
-    // decided once and locked for the rest of the gesture
-    if (panRef.current && pointersRef.current.size >= 2 && scrollRef.current) {
-      queuePinchMove(pointersRef.current);
+      tapCandidateRef.current = null;
+      completedTapRef.current = null;
+    } else if (tapCandidateRef.current) {
+      // Keep tap candidates free of accidental resize or move from jitter.
       return;
     }
-    if (deadPointersRef.current.has(e.pointerId)) return;
     if (dragRef.current && dragRef.current.kind !== "handpan") startAutoScroll();
     applyDrag(e.clientX, e.clientY);
   };
 
   const onGridUp = (e: React.PointerEvent) => {
-    const wasPanning = panRef.current !== null;
-    pointersRef.current.delete(e.pointerId);
-    if (pointersRef.current.size === 0) pressStartRef.current = null;
+    if (!endRollPointer(e.pointerId)) return;
     stopAutoScroll();
     setDragTip(null);
-    if (wasPanning) {
-      if (pointersRef.current.size < 2) {
-        panRef.current = null;
-        pinchRef.current = null;
+    if (e.type !== "pointerup") { cancelDragForPan(); return; }
+    const tap = tapCandidateRef.current;
+    tapCandidateRef.current = null;
+    if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= MOVE_THRESHOLD) {
+      const previous = completedTapRef.current;
+      const pos = posFromClient(e.clientX, e.clientY);
+      const now = performance.now();
+      const double = previous && previous.tool === tap.tool &&
+        previous.noteId === tap.noteId && now - previous.time < 350 &&
+        Math.hypot(tap.x - previous.x, tap.y - previous.y) < 28;
+      if (pos && tap.tool === "select") {
+        if (double) {
+          if (tap.noteId) deleteNote(tap.noteId);
+          else createNoteAt(pos.midi, pos.stepFloat);
+        } else {
+          setSelectedIds(tap.noteId ? [tap.noteId] : []);
+          setPrimaryId(tap.noteId);
+          setSelectedTextId(null);
+        }
+        completedTapRef.current = double ? null : { ...tap, time: now };
+        setSelRect(null);
+        dragRef.current = null;
+      } else if (pos && tap.tool === "note") {
+        let noteId = tap.noteId;
+        if (dragRef.current?.kind === "pending") {
+          noteId = createNoteAt(pos.midi, pos.stepFloat).id;
+          dragRef.current = null;
+        }
+        if (double && noteId) setNoteMenuId(noteId);
+        completedTapRef.current = double ? null : { ...tap, noteId, time: now };
       }
-      // Fingers still down took part in the pan and their original drags
-      // were cancelled: keep them inert until they lift, so a leftover
-      // finger can never place or move a note on release. Normal mode
-      // resumes once every pointer is up.
-      for (const id of pointersRef.current.keys()) deadPointersRef.current.add(id);
-      dragRef.current = null;
-      dragSnapshotRef.current = null;
-      return;
-    }
-    if (deadPointersRef.current.has(e.pointerId)) {
-      deadPointersRef.current.delete(e.pointerId);
-      if (pointersRef.current.size === 0) deadPointersRef.current.clear();
-      dragRef.current = null;
-      dragSnapshotRef.current = null;
-      return;
+    } else {
+      completedTapRef.current = null;
     }
     clearLongPress();
     const drag = dragRef.current;
@@ -1834,40 +1627,59 @@ export function App() {
       if (ids.length > 0) setSelectedTextId(null);
       setSelRect(null);
     }
+    finishEdit("gesture");
     dragRef.current = null;
     dragSnapshotRef.current = null;
     stopPreview();
   };
 
-  // Safety net: if a pointerup/pointercancel is ever missed by the grid
-  // (capture lost, gesture taken over by the OS), prune the tracked
-  // pointer at window level anyway. A stale entry would make the next
-  // single-finger tap look like a "second finger" and swallow it as a
-  // pan — this guarantees the pointer map can never stay stuck.
+  // A release outside the captured surface, lost capture or window blur
+  // must abandon an unfinished edit and stop any held audition.
+  const abandonRollRef = useRef<(id?: number) => void>(() => {});
+  abandonRollRef.current = (id?: number) => {
+    if (id !== undefined && !pointersRef.current.has(id)) return;
+    if (id === undefined) {
+      pointersRef.current.clear();
+      pinchPairRef.current = null;
+      pinchRef.current = null;
+      panRef.current = null;
+      suppressRollRef.current = false;
+    } else {
+      endRollPointer(id);
+    }
+    cancelDragForPan();
+    keyDragRef.current = null;
+  };
   useEffect(() => {
-    const prune = (e: PointerEvent) => {
-      pointersRef.current.delete(e.pointerId);
-      if (pointersRef.current.size < 2) {
-        panRef.current = null;
-        pinchRef.current = null;
-      }
-      keyPointersRef.current.delete(e.pointerId);
-      keyDeadRef.current.delete(e.pointerId);
-      if (keyPointersRef.current.size === 0) keyDragRef.current = null;
-    };
+    const prune = (e: PointerEvent) => abandonRollRef.current(e.pointerId);
+    const blur = () => abandonRollRef.current();
     window.addEventListener("pointerup", prune);
     window.addEventListener("pointercancel", prune);
+    window.addEventListener("lostpointercapture", prune);
+    window.addEventListener("blur", blur);
     return () => {
       window.removeEventListener("pointerup", prune);
       window.removeEventListener("pointercancel", prune);
+      window.removeEventListener("lostpointercapture", prune);
+      window.removeEventListener("blur", blur);
     };
   }, []);
 
   // ---------- keyboard ----------
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) return;
+      if (target?.closest("input,textarea,select,[contenteditable=true]")) return;
+      if (e.key === "Escape") {
+        if (helpOpen) { setHelpOpen(false); e.preventDefault(); return; }
+        if (menuOpen) { setMenuOpen(false); e.preventDefault(); return; }
+        if (bpmOpen) { setBpmOpen(false); e.preventDefault(); return; }
+        if (centPopClick) { setCentPopOpen(false); setCentPopClick(false); centBtnRef.current?.focus(); e.preventDefault(); return; }
+        if (magnetPopClick) { setMagnetPopOpen(false); setMagnetPopClick(false); magnetBtnRef.current?.focus(); e.preventDefault(); return; }
+      }
+      if (helpOpen || menuOpen || bpmOpen || centPopClick || magnetPopClick || target?.closest("[aria-modal=true]")) return;
+      if (e.code === "Space" && target?.closest("button,[role=button],[role=option]")) return;
       const mod = e.ctrlKey || e.metaKey;
       if (e.code === "Space") {
         e.preventDefault();
@@ -1921,20 +1733,15 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  if (!query.error && (query.isPending || !loadedRef.current)) {
-    return (
-      <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)]">
-        <p className="text-sm text-[var(--dim)]">ピアノロールを読み込み中…</p>
-      </div>
-    );
-  }
-  if (query.error) {
+  if (loadError) {
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-[var(--bg)] px-4 text-center">
         <p className="text-sm text-[var(--text)]">読み込みに失敗しました。</p>
+        <p className="text-xs text-[var(--dim)]">保存データは変更していません。範囲外・破損データはバックアップして保全してください。</p>
+        {readStoredRaw() !== null && <button type="button" onClick={() => { const raw = readStoredRaw(); if (raw !== null) downloadProjectBackup(raw); }} className="rounded-lg bg-[var(--surface2)] px-4 py-2 text-sm">保存データをバックアップ</button>}
         <button
           type="button"
-          onClick={() => void query.refetch()}
+          onClick={reload}
           className="rounded-lg bg-[var(--surface2)] px-4 py-2 text-sm text-[var(--text)]"
         >
           再読み込み
@@ -1959,8 +1766,7 @@ export function App() {
     }
   };
   const tipClickGuard = (key: string) => {
-    const s = tipSuppressRef.current;
-    if (s && s.key === key && Date.now() - s.t < 800) {
+    if (tipSuppressRef.current === key) {
       tipSuppressRef.current = null;
       return true;
     }
@@ -1968,6 +1774,7 @@ export function App() {
   };
   const tipProps = (key: string, text: string) => ({
     onPointerDown: (e: ReactPointerEvent<HTMLElement>) => {
+      tipSuppressRef.current = null;
       tipStartRef.current = { x: e.clientX, y: e.clientY };
       clearTipTimer();
       const el = e.currentTarget;
@@ -1981,9 +1788,10 @@ export function App() {
           top: above ? r.top - 6 : r.bottom + 6,
           above,
         });
-        tipSuppressRef.current = { key, t: Date.now() };
+        tipSuppressRef.current = key;
       }, 520);
     },
+    onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => { if (e.key === "Enter" || e.key === " ") tipSuppressRef.current = null; },
     onPointerMove: (e: ReactPointerEvent<HTMLElement>) => {
       const s = tipStartRef.current;
       if (s && Math.hypot(e.clientX - s.x, e.clientY - s.y) > MOVE_THRESHOLD) clearTipTimer();
@@ -2054,23 +1862,10 @@ export function App() {
   const strokeToPoints = (s: Stroke) =>
     s.points.map((pt) => `${Math.max(0, pt.x * STEPS_PER_BEAT * cellW)},${(TOP_MIDI + 1 - pt.y) * rowH}`).join(" ");
 
-  // Ends one piano-key pointer. Lifting out of a two-finger key gesture
-  // clears the shared pinch/pan state and leaves any remaining finger
-  // inert until it lifts; lifting the last finger ends the audition.
   const endKeyPointer = (pointerId: number) => {
-    const wasGesture = keyPointersRef.current.size >= 2;
-    keyPointersRef.current.delete(pointerId);
-    keyDeadRef.current.delete(pointerId);
-    if (wasGesture) {
-      pinchRef.current = null;
-      panRef.current = null;
-      keyDragRef.current = null;
-      for (const id of keyPointersRef.current.keys()) keyDeadRef.current.add(id);
-    }
-    if (keyPointersRef.current.size === 0) {
-      keyDragRef.current = null;
-      stopPreview();
-    }
+    if (!endRollPointer(pointerId)) return;
+    keyDragRef.current = null;
+    stopPreview();
   };
 
   const menuNote = noteMenuId ? project.notes.find((n) => n.id === noteMenuId) ?? null : null;
@@ -2138,7 +1933,8 @@ export function App() {
               title="ヘルプ"
               aria-label="ヘルプ(操作説明を開く)"
               aria-expanded={helpOpen}
-              onClick={() => { setHelpOpen(true); setMenuOpen(false); setBpmOpen(false); }}
+              {...tipProps("help", "ヘルプ(操作説明を開く)")}
+              onClick={() => { if (tipClickGuard("help")) return; setHelpOpen(true); setMenuOpen(false); setBpmOpen(false); }}
               className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--surface2)] text-sm font-bold text-[var(--text)]"
             >
               <IconInfo size={17} />
@@ -2148,7 +1944,8 @@ export function App() {
               title="メニュー"
               aria-label="メニュー(音量・ズーム・移動・書き出し)"
               aria-expanded={menuOpen}
-              onClick={() => { setMenuOpen((v) => !v); setBpmOpen(false); }}
+              {...tipProps("menu", "メニュー(音量・ズーム・移動・書き出し)")}
+              onClick={() => { if (tipClickGuard("menu")) return; setMenuOpen((v) => !v); setBpmOpen(false); }}
               className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface2)] text-base font-bold text-[var(--text)]"
             >
               <IconMenuDots size={18} />
@@ -2160,29 +1957,36 @@ export function App() {
             <div
               role="dialog"
               aria-label="BPM調整"
-              className="absolute left-1.5 top-full z-50 w-64 max-w-[calc(100vw-1rem)] rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
+              className="absolute left-1.5 top-full z-50 w-64 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-48px-env(safe-area-inset-top,0px))] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
             >
               <p className="mb-2 text-xs font-bold text-[var(--dim)]">BPM(テンポ)</p>
               <div className="flex items-center gap-2">
-                <button type="button" aria-label="BPMを下げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm - 1, 40, 240) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconMinus size={16} /></button>
+                <button type="button" aria-label="BPMを下げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm - 1, BPM_MIN, BPM_MAX) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconMinus size={16} /></button>
                 <input
                   aria-label="BPM"
                   type="number"
-                  min={40}
-                  max={240}
-                  value={project.bpm}
-                  onChange={(e) => setProject((p) => ({ ...p, bpm: clamp(Number(e.target.value) || 120, 40, 240) }))}
+                  step="any"
+                  min={BPM_MIN}
+                  max={BPM_MAX}
+                  value={bpmDraft ?? project.bpm}
+                  onFocus={() => { bpmCancelRef.current = false; setBpmDraft(String(project.bpm)); }}
+                  onBlur={(e) => { const raw = e.currentTarget.value; const v = Number(raw); if (!bpmCancelRef.current && raw.trim() && Number.isFinite(v)) setProject(p => ({ ...p, bpm: clamp(v, BPM_MIN, BPM_MAX) })); setBpmDraft(null); bpmCancelRef.current = false; }}
+                  onChange={(e) => setBpmDraft(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { bpmCancelRef.current = true; e.stopPropagation(); e.currentTarget.blur(); } }}
                   className="w-16 rounded-md bg-[var(--surface)] px-1 py-1.5 text-center font-mono text-[var(--text)]"
                 />
-                <button type="button" aria-label="BPMを上げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm + 1, 40, 240) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconPlus size={16} /></button>
+                <button type="button" aria-label="BPMを上げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm + 1, BPM_MIN, BPM_MAX) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconPlus size={16} /></button>
                 <button type="button" aria-label="BPM調整を閉じる" onClick={() => setBpmOpen(false)} className="ml-auto flex h-8 w-8 items-center justify-center rounded-md bg-[var(--surface)] text-[var(--dim)]"><IconX size={15} /></button>
               </div>
               <input
                 aria-label="BPMスライダー"
                 type="range"
-                min={40}
-                max={240}
+                min={BPM_MIN}
+                max={BPM_MAX}
                 value={project.bpm}
+                onPointerDown={() => beginEdit("bpm-slider")}
+                onPointerUp={() => finishEdit("bpm-slider")}
+                onPointerCancel={() => finishEdit("bpm-slider", false)}
                 onChange={(e) => setProject((p) => ({ ...p, bpm: Number(e.target.value) }))}
                 className="mt-2 w-full"
               />
@@ -2250,6 +2054,7 @@ export function App() {
               onPointerMove={magnetPressMove}
               onPointerUp={magnetPressEnd}
               onPointerCancel={magnetPressEnd}
+              onLostPointerCapture={magnetPressEnd}
               onClick={magnetClick}
               className={`relative flex h-8 w-8 shrink-0 touch-none items-center justify-center rounded-lg text-[15px] ${
                 snapOn ? "bg-[#5eead4] font-bold text-black" : "bg-[var(--surface2)] text-[var(--text)]"
@@ -2304,7 +2109,7 @@ export function App() {
           <div
             role="dialog"
             aria-label="メニュー"
-            className="absolute right-2 top-full z-50 w-72 max-w-[calc(100vw-1rem)] rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
+            className="absolute right-2 top-full z-50 w-72 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-86px-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-3 shadow-2xl"
           >
             <div className="flex items-center justify-between">
               <span className="text-sm font-bold">メニュー</span>
@@ -2452,8 +2257,9 @@ export function App() {
             </div>
 
             <p className="mt-3 text-xs text-[var(--dim)]">
-              ノート {project.notes.length} 件 / メモ {project.strokes.length + project.texts.length} 件 ・ {saveState}
+              ノート {project.notes.length} 件 / メモ {project.strokes.length + project.texts.length} 件 ・ {saveState}{viewSaveFailed ? " / 表示設定の保存失敗" : ""}
             </p>
+            {saveError && <div role="alert" className="text-xs mt-1 text-red-300">{saveError} <button type="button" onClick={backup} className="underline">編集データをバックアップ</button></div>}
 
             <div className="mt-3 flex gap-2 border-t border-[var(--border)] pt-3">
               <button
@@ -2494,6 +2300,18 @@ export function App() {
         )}
       </header>
 
+      {saveError && !menuOpen && (
+        <div role="alert" className="absolute left-2 right-2 top-24 z-50 rounded-lg border border-red-500/60 bg-[var(--surface2)] p-2 text-xs shadow-lg">
+          <p>保存できない状態です。{saveError}</p>
+          <div className="flex gap-2 mt-1">
+            <button type="button" onClick={backup} className="rounded bg-[var(--surface)] px-2">編集データをバックアップ</button>
+            <button type="button" onClick={retrySave} className="rounded bg-[var(--surface)] px-2">再試行</button>
+          </div>
+        </div>
+      )}
+
+      {audioError && <div role="status" className="shrink-0 bg-[var(--surface2)] px-2 py-1 text-xs text-red-300">音声を開始できませんでした。再生または試聴を再試行してください。</div>}
+
       {/* piano roll */}
       <div className="relative min-h-0 flex-1">
       <div ref={scrollRef} className="roll-scroll h-full touch-none overflow-auto" onScroll={onScrollSave}>
@@ -2517,6 +2335,7 @@ export function App() {
                 // timer here: no matter how long or how far this drag
                 // lasts, it can never turn into a loop-range edit.
                 rulerRef.current = { scrubbing: true };
+                if (playing) cancelPlayback();
                 seekTo(step);
                 updateScrubAudition(step);
               }}
@@ -2527,14 +2346,8 @@ export function App() {
                 seekTo(step);
                 updateScrubAudition(step);
               }}
-              onPointerUp={() => {
-                rulerRef.current = null;
-                stopScrubAudition();
-              }}
-              onPointerCancel={() => {
-                rulerRef.current = null;
-                stopScrubAudition();
-              }}
+              onPointerUp={finishScrub}
+              onPointerCancel={finishScrub}
               onDoubleClick={() => zoomToFit()}
             >
               {Array.from({ length: TOTAL_BARS }, (_, b) => (
@@ -2587,21 +2400,28 @@ export function App() {
                       aria-valuenow={val}
                       aria-valuetext={`${fmtBeats(val)}拍`}
                       className="absolute top-0 z-10 flex h-full touch-none items-center justify-center"
-                      style={{ left: x - 14, width: 28, cursor: "ew-resize" }}
+                      style={{ left: (() => {
+                        const start = clamp(loopRange.start * cellW - 14, 0, Math.max(0, gridW - 56));
+                        const end = clamp(loopRange.end * cellW - 14, start + 28, Math.max(start + 28, gridW - 28));
+                        return edge === "start" ? start : end;
+                      })(), width: 28, cursor: "ew-resize" }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
-                        loopHandleRef.current = { edge };
+                        const parent = (e.currentTarget as HTMLElement).parentElement;
+                        if (!parent || loopHandleRef.current) return;
+                        loopHandleRef.current = { edge, id: e.pointerId, offset: e.clientX - parent.getBoundingClientRect().left - x, before: { ...loopRange } };
                       }}
                       onPointerMove={(e) => {
-                        if (loopHandleRef.current?.edge !== edge) return;
+                        if (loopHandleRef.current?.edge !== edge || loopHandleRef.current.id !== e.pointerId) return;
                         const parent = (e.currentTarget as HTMLElement).parentElement;
                         if (!parent) return;
                         const rect = parent.getBoundingClientRect();
-                        moveEdge(clamp(Math.round((e.clientX - rect.left) / cellW), 0, TOTAL_STEPS));
+                        moveEdge(clamp(Math.round((e.clientX - rect.left - loopHandleRef.current.offset) / cellW), 0, TOTAL_STEPS));
                       }}
-                      onPointerUp={() => { loopHandleRef.current = null; }}
-                      onPointerCancel={() => { loopHandleRef.current = null; }}
+                      onPointerUp={(e) => { if (loopHandleRef.current?.id === e.pointerId) loopHandleRef.current = null; }}
+                      onPointerCancel={(e) => { const drag = loopHandleRef.current; if (drag?.id === e.pointerId) { loopHandleRef.current = null; setLoopRange(drag.before); } }}
+                      onLostPointerCapture={(e) => { const drag = loopHandleRef.current; if (drag?.id === e.pointerId) { loopHandleRef.current = null; setLoopRange(drag.before); } }}
                       onKeyDown={(e) => {
                         const d = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
                         if (!d) return;
@@ -2642,46 +2462,21 @@ export function App() {
               className="sticky left-0 z-10 shrink-0 touch-none bg-[#0b0e13]"
               style={{ width: KEY_W }}
               onPointerDown={(e) => {
-                if (e.pointerType === "mouse" && e.button !== 0) return;
                 const el = e.currentTarget as HTMLElement;
-                try { el.setPointerCapture(e.pointerId); } catch { /* noop */ }
-                keyPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-                if (keyPointersRef.current.size === 2) {
-                  // second finger on the keys: cut any audition and hand
-                  // over to the shared pinch/pan gesture
-                  stopPreview();
-                  keyDragRef.current = null;
-                  const pts = [...keyPointersRef.current.values()];
-                  const a = pts[0] ?? { x: 0, y: 0 };
-                  const b = pts[1] ?? a;
-                  beginPinch(a, b);
-                  return;
-                }
-                if (keyPointersRef.current.size > 2 || keyDeadRef.current.has(e.pointerId)) return;
+                if (!registerRollPointer(e, el)) return;
+                completedTapRef.current = null;
                 // single finger: audition the key under the finger
                 const rect = el.getBoundingClientRect();
                 const idx = clamp(Math.floor((e.clientY - rect.top) / rowH), 0, ROWS - 1);
-                keyDragRef.current = { y: e.clientY, st: scrollRef.current?.scrollTop ?? 0, scrolling: false };
+                keyDragRef.current = { x: e.clientX, y: e.clientY, st: scrollRef.current?.scrollTop ?? 0, scrolling: false };
                 startPreview(TOP_MIDI - idx, 0);
               }}
               onPointerMove={(e) => {
-                const tracked = keyPointersRef.current.get(e.pointerId);
-                if (tracked) {
-                  tracked.x = e.clientX;
-                  tracked.y = e.clientY;
-                }
-                // two-finger gesture on the keys: the SAME shared
-                // pinch/pan state machine as the grid (beginPinch /
-                // applyPinchMove), including the single-axis zoom lock
-                if (keyPointersRef.current.size >= 2 && pinchRef.current && panRef.current && scrollRef.current) {
-                  queuePinchMove(keyPointersRef.current);
-                  return;
-                }
-                if (keyDeadRef.current.has(e.pointerId)) return;
+                if (!trackRollPointer(e)) return;
                 const kd = keyDragRef.current;
                 if (!kd) return;
                 const dy = e.clientY - kd.y;
-                if (!kd.scrolling && Math.abs(dy) > 8) {
+                if (!kd.scrolling && Math.hypot(e.clientX - kd.x, dy) > 8) {
                   // recognised as a scroll drag: silence the keys for the
                   // rest of this drag — cut the note that just started
                   // and never start another one while crossing keys
@@ -2694,6 +2489,7 @@ export function App() {
               }}
               onPointerUp={(e) => endKeyPointer(e.pointerId)}
               onPointerCancel={(e) => endKeyPointer(e.pointerId)}
+              onLostPointerCapture={(e) => endKeyPointer(e.pointerId)}
             >
               {Array.from({ length: ROWS }, (_, i) => {
                 const midi = TOP_MIDI - i;
@@ -2708,7 +2504,7 @@ export function App() {
                     className={`flex w-full touch-none items-center justify-end border-b border-r pr-1.5 font-mono text-[10px] ${
                       black ? "border-[#0b0e13] bg-[#23262b] text-[#9aa4b0]" : "border-[#c9ced6] bg-[#e8eaed] text-[#333]"
                     } ${midi % 12 === 0 ? "font-bold" : ""}`}
-                    style={{ height: rowH, minHeight: rowH }}
+                    style={{ height: rowH, minHeight: rowH, fontSize: Math.min(10, rowH * 0.8), lineHeight: `${rowH}px`, overflow: "hidden" }}
                   >
                     {midi % 12 === 0 || rowH >= 26 ? noteName(midi) : ""}
                   </button>
@@ -2742,6 +2538,7 @@ export function App() {
               onPointerMove={onGridMove}
               onPointerUp={onGridUp}
               onPointerCancel={onGridUp}
+              onLostPointerCapture={onGridUp}
               onContextMenu={(e) => e.preventDefault()}
             >
               {/* row shading, matching the keyboard: white-key rows are
@@ -2787,7 +2584,7 @@ export function App() {
                 {project.strokes.map((s) => (
                   <polyline
                     key={s.id}
-                    points={strokeToPoints(s)}
+                    points={strokePoints.get(s.id)}
                     fill="none"
                     stroke={s.color}
                     strokeWidth={s.width}
@@ -2812,20 +2609,34 @@ export function App() {
 
               {/* notes */}
               {project.notes.map((n) => {
-                const sel = selectedIds.includes(n.id) || (liveSelIds?.includes(n.id) ?? false);
-                const scrubbing = scrubIds.includes(n.id);
+                const sel = selectedSet.has(n.id) || liveSet.has(n.id);
+                const scrubbing = scrubSet.has(n.id);
                 const sounding =
                   playing && playStep >= n.start && playStep < n.start + n.duration;
                 return (
                   <div
                     key={n.id}
                     data-note-id={n.id}
+                    role="button"
+                    aria-label={`${noteName(n.midi)} ${n.cents}セント 開始${fmtBeats(n.start)}拍 長さ${fmtBeats(n.duration)}拍`}
+                    aria-pressed={sel}
+                    tabIndex={primaryId === n.id || (!primaryId && project.notes[0]?.id === n.id) ? 0 : -1}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); setSelectedIds([n.id]); setPrimaryId(n.id); setSelectedTextId(null); setSheetDismissedFor(null); }
+                      else if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)) {
+                        e.preventDefault(); e.stopPropagation();
+                        const d = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
+                        const sorted = [...project.notes].sort((a,b) => e.key === "ArrowUp" || e.key === "ArrowDown" ? b.midi-a.midi || a.start-b.start : a.start-b.start || b.midi-a.midi);
+                        const next = sorted[sorted.findIndex(x=>x.id===n.id)+d];
+                        if (next) { setSelectedIds([next.id]); setPrimaryId(next.id); Array.from(gridRef.current?.querySelectorAll<HTMLElement>("[data-note-id]") ?? []).find(x=>x.dataset.noteId===next.id)?.focus(); }
+                      }
+                    }}
                     className="absolute rounded-[4px] border"
                     style={{
-                      left: n.start * cellW + 1,
-                      top: (TOP_MIDI - n.midi) * rowH + 1.5,
-                      width: Math.max(6, n.duration * cellW - 2),
-                      height: rowH - 3,
+                      left: n.start * cellW + Math.min(1, cellW / 4),
+                      top: (TOP_MIDI - n.midi) * rowH + Math.min(1.5, rowH / 4),
+                      width: Math.max(1, n.duration * cellW - Math.min(2, n.duration * cellW / 2)),
+                      height: Math.max(1, rowH - Math.min(3, rowH / 2)),
                       // The note wears its cents colour (same shared
                       // CENT_DEFS the preset buttons use; 0¢ = the
                       // standard #b6f09c). Selection no longer recolours
@@ -2833,7 +2644,7 @@ export function App() {
                       // below, so state never hides the cents colour.
                       background: centColor(n.cents),
                       borderColor: sel ? "#e07b00" : "rgba(0,0,0,0.35)",
-                      borderWidth: sel ? 2 : 1,
+                      borderWidth: Math.min(sel ? 2 : 1, rowH / 4, Math.max(0.25, n.duration * cellW / 4)),
                       // State is never colour-only: selection = thick
                       // border + outer ring, sounding (playback) = white
                       // ring + brightness, scrub-audition = teal ring.
@@ -2860,8 +2671,8 @@ export function App() {
                         const name = noteName(n.midi);
                         const centsTxt =
                           n.cents !== 0 ? ` ${n.cents > 0 ? "+" : ""}${n.cents}¢` : "";
-                        const w = Math.max(6, n.duration * cellW - 2);
-                        let fs = clamp(Math.floor((rowH - 3) * 0.66), 6, 11);
+                        const w = Math.max(1, n.duration * cellW - Math.min(2, n.duration * cellW / 2));
+                        let fs = clamp(Math.floor((rowH - Math.min(3, rowH / 2)) * 0.85), 6, 11);
                         const fits = (t: string, s: number) => t.length * s * 0.62 <= w - 2;
                         const full = name + centsTxt;
                         while (fs > 6 && !fits(full, fs)) fs -= 1;
@@ -2873,7 +2684,7 @@ export function App() {
                             className="pointer-events-none absolute left-0 top-0 whitespace-nowrap px-[2px] font-mono font-bold text-black/80"
                             style={{
                               fontSize: fs,
-                              lineHeight: `${Math.max(rowH - 3, fs + 1)}px`,
+                              lineHeight: `${Math.max(rowH - Math.min(3, rowH / 2), fs)}px`,
                               textShadow: "0 0 2px rgba(255,255,255,0.35)",
                             }}
                           >
@@ -2956,12 +2767,7 @@ export function App() {
                       type="button"
                       aria-label="このノートを複製"
                       onClick={() => {
-                        const end = clamp(menuNote.start + menuNote.duration, 0, TOTAL_STEPS - 1);
-                        placeCopies(
-                          [{ midi: menuNote.midi, start: menuNote.start, duration: menuNote.duration, cents: menuNote.cents }],
-                          menuNote.start,
-                          end,
-                        );
+                        placeCopies([menuNote], menuNote.start + menuNote.duration);
                         setNoteMenuId(null);
                       }}
                       className="flex-1 rounded-md bg-[var(--surface)] px-2 py-1.5 text-xs"
@@ -2977,21 +2783,7 @@ export function App() {
                       削除
                     </button>
                   </div>
-                  <div className="mt-1.5 flex items-center gap-1">
-                    <span className="text-[11px] text-[var(--dim)]">セント</span>
-                    {[-33, -10, 0, 50].map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        aria-label={`このノートのセントを${c}に設定`}
-                        onClick={() => updateNote(menuNote.id, { cents: c })}
-                        style={{ background: centColor(c) }}
-                        className={`rounded-md px-2 py-1 font-mono text-[11px] text-black ${menuNote.cents === c ? "font-bold shadow-[inset_0_0_0_2px_rgba(0,0,0,0.6)]" : ""}`}
-                      >
-                        {c > 0 ? `+${c}` : c}
-                      </button>
-                    ))}
-                  </div>
+                  <button type="button" aria-label="このノートのセント調整を開く" onClick={() => { setSelectedIds([menuNote.id]); setPrimaryId(menuNote.id); setSheetDismissedFor(null); setNoteMenuId(null); }} className="mt-1.5 w-full rounded-md bg-[var(--surface)] px-2 py-1.5 text-xs">セント調整</button>
                 </div>
               )}
 
@@ -3007,10 +2799,9 @@ export function App() {
                       autoFocus
                       value={t.text}
                       placeholder="メモを入力"
-                      onChange={(e) =>
-                        setProject((p) => ({ ...p, texts: p.texts.map((x) => (x.id === t.id ? { ...x, text: e.target.value } : x)) }))
-                      }
-                      onBlur={() => setEditingTextId(null)}
+                      onChange={(e) => updateText(t.id, { text: e.target.value })}
+                      onFocus={() => beginEdit("text")}
+                      onBlur={() => { finishEdit("text"); setEditingTextId(null); }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
                       }}
@@ -3037,16 +2828,20 @@ export function App() {
                       background: isSelText ? "rgba(255,255,255,0.14)" : undefined,
                       borderRadius: 4,
                       padding: isSelText ? "0 3px" : undefined,
-                      cursor: tool === "text" || tool === "note" ? "move" : "default",
-                      pointerEvents: tool === "erase" ? "none" : "auto",
+                      cursor: tool === "text" ? "move" : "default",
+                      pointerEvents: tool === "text" ? "auto" : "none",
                     }}
                     onPointerDown={(e) => {
-                      if (tool !== "text" && tool !== "note") return;
+                      if (tool !== "text") return;
                       e.stopPropagation();
+                      const grid = gridRef.current;
+                      if (!grid || !registerRollPointer(e, grid)) return;
+                      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+                      completedTapRef.current = null;
+                      takeDragSnapshot();
                       setSelectedTextId(t.id);
                       setSelectedIds([]);
                       setPrimaryId(null);
-                      try { (gridRef.current as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
                       const rect = gridRef.current?.getBoundingClientRect();
                       if (!rect) return;
                       const beats = (e.clientX - rect.left) / cellW / STEPS_PER_BEAT;
@@ -3145,10 +2940,10 @@ export function App() {
         <div
           role="dialog"
           aria-label={`セント調整 ${noteName(selectedNote.midi)}`}
-          className="fixed inset-x-0 bottom-0 z-40 border-t border-[#ffb454]/40 bg-[#1d1a12] px-2 pt-1 pb-safe shadow-2xl"
+          className="relative z-40 shrink-0 border-t border-[#ffb454]/40 bg-[#1d1a12] px-1 pt-1 pb-safe shadow-2xl"
         >
-          <div className="flex h-8 items-center gap-1">
-            <span className="shrink-0 font-mono text-sm font-bold text-[#ffb454]">
+          <div className="flex h-8 min-w-0 items-center gap-px">
+            <span className="shrink-0 font-mono text-[10px] font-bold text-[#ffb454]">
               {noteName(selectedNote.midi)}
             </span>
             {centEditingId === selectedNote.id ? (
@@ -3165,46 +2960,35 @@ export function App() {
                 onBlur={commitCentDraft}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
-                  if (e.key === "Escape") setCentEditingId(null);
+                  if (e.key === "Escape") { centCancelRef.current = true; e.stopPropagation(); e.currentTarget.blur(); }
                 }}
                 onFocus={(e) => e.target.select()}
-                className="w-14 shrink-0 rounded-md bg-[var(--surface2)] px-1 py-0.5 text-center font-mono text-sm text-[var(--text)]"
+                className="w-10 min-w-0 shrink-0 rounded-md bg-[var(--surface2)] px-0.5 py-0.5 text-center font-mono text-[10px] text-[var(--text)]"
               />
             ) : (
               <button
                 type="button"
                 aria-label={`セント ${selectedNote.cents > 0 ? `+${selectedNote.cents}` : selectedNote.cents}¢(タップでその場で編集)`}
-                onClick={() => { setCentDraft(String(selectedNote.cents)); setCentEditingId(selectedNote.id); }}
-                className="shrink-0 rounded-md px-1 py-0.5 font-mono text-sm font-bold text-[#ffb454] underline decoration-dotted underline-offset-4"
+                onClick={() => { centCancelRef.current = false; setCentDraft(String(selectedNote.cents)); setCentEditingId(selectedNote.id); }}
+                className="shrink-0 rounded-md px-0.5 py-0.5 font-mono text-[10px] font-bold text-[#ffb454] underline decoration-dotted underline-offset-4"
               >
                 {selectedNote.cents > 0 ? `+${selectedNote.cents}` : selectedNote.cents}¢
               </button>
             )}
-            <span className="shrink-0 font-mono text-[11px] text-[var(--dim)]" aria-label={`周波数 ${freqOf(selectedNote.midi, selectedNote.cents).toFixed(1)}ヘルツ`}>
+            <span className="shrink-0 font-mono text-[10px] text-[var(--dim)]" aria-label={`周波数 ${freqOf(selectedNote.midi, selectedNote.cents).toFixed(1)}ヘルツ`}>
               {Math.round(freqOf(selectedNote.midi, selectedNote.cents))}Hz
             </span>
             {selectedIds.length > 1 && (
-              <span className="shrink-0 text-[11px] text-[var(--dim)]">{selectedIds.length}件</span>
+              <span className="hidden shrink-0 text-[10px] text-[var(--dim)] min-[420px]:inline">{selectedIds.length}件</span>
             )}
-            <span className="ml-auto flex shrink-0 items-center gap-0.5" role="group" aria-label="選択ノートの移調と移動">
-              <button type="button" aria-label="選択ノートを1オクターブ下げる" {...tipProps("tr-12", "移調: 1オクターブ下げる")} onClick={() => { if (tipClickGuard("tr-12")) return; transposeSelected(-12); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronsDown size={15} /></button>
-              <button type="button" aria-label="選択ノートを半音下げる" {...tipProps("tr-1", "移調: 半音下げる")} onClick={() => { if (tipClickGuard("tr-1")) return; transposeSelected(-1); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronDown size={15} /></button>
-              <button type="button" aria-label="選択ノートを半音上げる" {...tipProps("tr1", "移調: 半音上げる")} onClick={() => { if (tipClickGuard("tr1")) return; transposeSelected(1); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronUp size={15} /></button>
-              <button type="button" aria-label="選択ノートを1オクターブ上げる" {...tipProps("tr12", "移調: 1オクターブ上げる")} onClick={() => { if (tipClickGuard("tr12")) return; transposeSelected(12); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronsUp size={15} /></button>
-              <button type="button" aria-label="選択ノートを左へ移動" {...tipProps("nv-1", "移動: 左へ(グリッド1つ分)")} onClick={() => { if (tipClickGuard("nv-1")) return; nudgeSelected(-1); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronLeft size={15} /></button>
-              <button type="button" aria-label="選択ノートを右へ移動" {...tipProps("nv1", "移動: 右へ(グリッド1つ分)")} onClick={() => { if (tipClickGuard("nv1")) return; nudgeSelected(1); }} className="flex h-8 w-7 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronRight size={15} /></button>
+            <span className="ml-auto flex shrink-0 items-center gap-px" role="group" aria-label={`選択ノート${selectedIds.length}件の移調と移動`}>
+              <button type="button" aria-label="選択ノートを1オクターブ下げる" {...tipProps("tr-12", "移調: 1オクターブ下げる")} onClick={() => { if (tipClickGuard("tr-12")) return; transposeSelected(-12); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronsDown size={15} /></button>
+              <button type="button" aria-label="選択ノートを半音下げる" {...tipProps("tr-1", "移調: 半音下げる")} onClick={() => { if (tipClickGuard("tr-1")) return; transposeSelected(-1); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronDown size={15} /></button>
+              <button type="button" aria-label="選択ノートを半音上げる" {...tipProps("tr1", "移調: 半音上げる")} onClick={() => { if (tipClickGuard("tr1")) return; transposeSelected(1); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronUp size={15} /></button>
+              <button type="button" aria-label="選択ノートを1オクターブ上げる" {...tipProps("tr12", "移調: 1オクターブ上げる")} onClick={() => { if (tipClickGuard("tr12")) return; transposeSelected(12); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronsUp size={15} /></button>
+              <button type="button" aria-label="選択ノートを左へ移動" {...tipProps("nv-1", "移動: 左へ(グリッド1つ分)")} onClick={() => { if (tipClickGuard("nv-1")) return; nudgeSelected(-1); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronLeft size={15} /></button>
+              <button type="button" aria-label="選択ノートを右へ移動" {...tipProps("nv1", "移動: 右へ(グリッド1つ分)")} onClick={() => { if (tipClickGuard("nv1")) return; nudgeSelected(1); }} className="flex h-8 w-6 items-center justify-center rounded-md bg-[var(--surface2)] text-xs text-[var(--text)]"><IconChevronRight size={15} /></button>
             </span>
-            <button
-              type="button"
-              aria-label="選択ノートを試聴(押している間だけ鳴ります)"
-              onPointerDown={() => startPreview(selectedNote.midi, selectedNote.cents)}
-              onPointerUp={stopPreview}
-              onPointerLeave={stopPreview}
-              onPointerCancel={stopPreview}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm"
-            >
-              <IconVolume size={16} />
-            </button>
             <button
               type="button"
               aria-label="選択ノートを削除"
@@ -3213,7 +2997,7 @@ export function App() {
                 if (tipClickGuard("del-note")) return;
                 deleteSelected();
               }}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm"
+              className="flex h-8 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm"
             >
               <IconTrash size={16} />
             </button>
@@ -3225,7 +3009,7 @@ export function App() {
                 if (tipClickGuard("close-cents")) return;
                 setSheetDismissedFor(selectedNote.id);
               }}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm text-[var(--text)]"
+              className="flex h-8 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--surface2)] text-sm text-[var(--text)]"
             >
               <IconX size={16} />
             </button>
@@ -3240,12 +3024,13 @@ export function App() {
               onPointerMove={centPressMove}
               onPointerUp={centPressEnd}
               onPointerCancel={centPressEnd}
-              onClick={() => {
+              onLostPointerCapture={centPressEnd}
+              onClick={(e) => {
                 // A pointer press-drag already opened/closed the list
                 // via the gesture handlers; the click that follows it
                 // must not reopen it. A click with no gesture (keyboard)
                 // toggles the clickable list instead.
-                if (Date.now() - centSuppressClickRef.current < 600) {
+                if (e.detail !== 0 && Date.now() - centSuppressClickRef.current < 600) {
                   centSuppressClickRef.current = 0;
                   return;
                 }
@@ -3262,6 +3047,7 @@ export function App() {
                 ref={centPopRef}
                 role="listbox"
                 aria-label="セントプリセット一覧"
+                onKeyDown={(e) => listKeys(e, 2)}
                 className="absolute bottom-full left-0 z-50 mb-1 w-48 rounded-xl border border-[#ffb454]/40 bg-[#1d1a12] p-1 shadow-2xl"
               >
                 {/* 2 columns × 5 rows: left = positives descending,
@@ -3276,16 +3062,19 @@ export function App() {
                     const isHi = centHi === c;
                     const isCur = selectedNote.cents === c;
                     return (
-                      <div
+                      <button
+                        type="button"
                         key={c}
                         data-cent={c}
                         role="option"
+                        tabIndex={centPopClick ? 0 : -1}
                         aria-selected={isCur}
                         onClick={() => {
                           if (!centPopClick) return;
                           applyCents(c);
                           setCentPopOpen(false);
                           setCentPopClick(false);
+                          centBtnRef.current?.focus();
                         }}
                         style={{ background: d.bg }}
                         className={`flex h-10 items-center justify-center rounded-lg font-mono text-black ${
@@ -3297,7 +3086,7 @@ export function App() {
                         }`}
                       >
                         {c > 0 ? `+${c}` : c}¢
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
@@ -3329,15 +3118,16 @@ export function App() {
         >
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pb-2">
             <span className="text-sm font-bold" style={{ color: selectedText.color }}>テキストメモ</span>
-            <input
+            {editingTextId !== selectedText.id && <input
               aria-label="テキストメモ内容"
               type="text"
-              maxLength={300}
               value={selectedText.text}
+              onFocus={() => beginEdit("text")}
+              onBlur={() => finishEdit("text")}
               placeholder="メモの文字を入力"
               onChange={(e) => updateText(selectedText.id, { text: e.target.value })}
               className="min-w-44 flex-1 rounded-md bg-[var(--surface2)] px-2 py-2 text-[var(--text)]"
-            />
+            />}
             <button
               type="button"
               aria-label="メモ編集を閉じる"
@@ -3389,6 +3179,7 @@ export function App() {
           ref={magnetPopRef}
           role="listbox"
           aria-label="クオンタイズ一覧(FL Studio表記)"
+          onKeyDown={(e) => listKeys(e, 1)}
           className="fixed z-[65] w-44 rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-1 shadow-2xl"
           style={{ left: magnetAnchor.left, top: magnetAnchor.top }}
         >
@@ -3396,18 +3187,21 @@ export function App() {
             const isHi = magnetHi === i;
             const isCur = snapIdx === i;
             return (
-              <div
+              <button
+                type="button"
                 key={it.label}
                 data-snap={i}
                 role="option"
+                tabIndex={magnetPopClick ? 0 : -1}
                 aria-selected={isCur}
                 onClick={() => {
                   if (!magnetPopClick) return;
                   applySnapItem(i);
                   setMagnetPopOpen(false);
                   setMagnetPopClick(false);
+                  magnetBtnRef.current?.focus();
                 }}
-                className={`flex h-9 items-center justify-between rounded-lg px-2.5 font-mono text-[13px] text-[var(--text)] ${
+                className={`flex h-9 w-full items-center justify-between rounded-lg px-2.5 font-mono text-[13px] text-[var(--text)] ${
                   isHi
                     ? "bg-[#5eead4] font-bold text-black"
                     : isCur
@@ -3417,7 +3211,7 @@ export function App() {
               >
                 <span>{it.label}</span>
                 {isCur && <IconCheck size={12} />}
-              </div>
+              </button>
             );
           })}
         </div>
@@ -3449,6 +3243,7 @@ export function App() {
             role="dialog"
             aria-modal="true"
             aria-label="操作説明"
+            onKeyDown={(e) => { if (e.key === "Tab") { e.preventDefault(); helpCloseRef.current?.focus(); } }}
             className="max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl bg-[var(--surface)] p-4 pb-safe shadow-2xl sm:rounded-2xl"
           >
             <div className="flex items-center justify-between">
@@ -3456,6 +3251,7 @@ export function App() {
               <button
                 type="button"
                 aria-label="ヘルプを閉じる"
+                ref={helpCloseRef}
                 onClick={() => setHelpOpen(false)}
                 className="flex items-center gap-1 rounded-md bg-[var(--surface2)] px-3 py-1.5 text-sm text-[var(--text)]"
               >
@@ -3488,7 +3284,7 @@ export function App() {
               <li>アイコンだけの項目は、動かさず長押し(約0.5秒)すると名前と説明がツールチップで出ます。離すと消え、その押下ではボタンの動作はしません(磁石とセントの押しっぱドラッグ選択はリストが優先されます)。</li>
               <li>照準アイコンで再生追従の ON/OFF。ON の間、再生ヘッドが画面内に収まるよう自動でスクロールします。</li>
               <li>ループ範囲はルーラー両端のハンドル(取っ手)をドラッグして調整します。ルーラーのドラッグ自体はシーク専用で、ループに化けることはありません。新規作成は右上メニューの「ループ範囲を作成」から。開始/終了はメニューの −/＋ ボタンや、ハンドル選択中の矢印キーでも変えられます。</li>
-              <li>右上メニューから MIDI書き出しができます。セントはピッチベンド(±200¢ 前提)で反映しますが、単一チャンネルのため、異なるセントのノートが重なるとベンドが干渉する場合があります。</li>
+              <li>右上メニューから MIDI書き出しができます。個別セントはMPE参考の複数チャンネルとピッチベンド(±200¢を指定)で保持します。対応音源で読み込んでください。15チャンネルで音高を保持できない重なりは書き出し時に通知します。</li>
             </ul>
 
             <h3 className="mt-4 text-sm font-bold text-[#ffb454]">セント(微分音)</h3>
