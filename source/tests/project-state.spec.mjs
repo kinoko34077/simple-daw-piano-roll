@@ -198,3 +198,28 @@ test('divergent retained draft remains downloadable but cannot overwrite newer d
     expect(await getRaw(b)).toBe(newer);
   }finally{await context.close();}
 });
+
+test('a new opener-linked tab and its reload never replay the opener pending draft',async({browser})=>{
+  const context=await browser.newContext({viewport:{width:390,height:844}});
+  const a=await context.newPage(),gate=await context.newPage();
+  try{
+    await open(a);await open(gate);await holdLock(gate);
+    await a.mouse.click(100,450);await expect(notes(a)).toHaveCount(25);
+    const opened=a.waitForEvent('popup');await a.evaluate(()=>window.open(location.href));
+    const b=await opened;await expect(notes(b)).toHaveCount(24);
+    await b.reload();await expect(notes(b)).toHaveCount(24);
+    expect(await getRaw(a)).toBe(null);
+    await releaseLock(gate);
+    await expect.poll(async()=>JSON.parse(await getRaw(a)||'null')?.project.notes.length).toBe(25);
+  }finally{await context.close();}
+});
+test('a journal already identical to the canonical value never resurfaces after another save',async({page})=>{
+  await page.setViewportSize({width:390,height:844});await open(page);
+  await page.mouse.click(100,450);await expect(notes(page)).toHaveCount(25);
+  await expect.poll(async()=>JSON.parse(await getRaw(page)||'null')?.project.notes.length).toBe(25);
+  const committed=await getRaw(page);
+  await page.evaluate(({key,raw})=>localStorage.setItem(key+':pending:completed-test',JSON.stringify({base:null,raw})),{key,raw:committed});
+  await page.mouse.click(220,430);await expect(notes(page)).toHaveCount(26);
+  await expect.poll(async()=>JSON.parse(await getRaw(page)||'null')?.project.notes.length).toBe(26);
+  expect(await page.evaluate(k=>localStorage.getItem(k+':pending:completed-test'),key)).toBe(null);
+});

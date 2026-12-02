@@ -30,6 +30,21 @@ export function encodeProject(project: Project, legacy: ReadonlyMap<string,strin
 function writeProject(raw: string, expectedRaw: string | null): string {
   if (localStorage.getItem(PROJECT_STORAGE_KEY) !== expectedRaw)
     throw new Error("別のタブで保存データが変更されました。再読み込み前に現在の編集をバックアップできます。");
+  // A crash after a completed canonical write can leave an identical
+  // journal behind. Before superseding that canonical value, remove only
+  // exact duplicates; divergent and still-pending values remain intact.
+  if (expectedRaw !== null) {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(RECOVERY_PREFIX)) continue;
+      const encoded = localStorage.getItem(key);
+      if (encoded === null) continue;
+      try {
+        const p = JSON.parse(encoded);
+        if (p.raw === expectedRaw) clearPending({ key, encoded, base: p.base, raw: p.raw });
+      } catch { /* preserve unrecognized data */ }
+    }
+  }
   localStorage.setItem(PROJECT_STORAGE_KEY, raw);
   if (localStorage.getItem(PROJECT_STORAGE_KEY) !== raw)
     throw new Error("保存の競合が発生しました。現在の編集をバックアップしてください。");
@@ -67,7 +82,10 @@ export function readOwnPending(): PendingSave | null {
     // A new tab can inherit sessionStorage from an opener. Do not replay
     // the opener's draft just because that new tab was created.
     const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-    if (nav && nav.type !== "reload" && nav.type !== "back_forward") return null;
+    if (nav && nav.type !== "reload" && nav.type !== "back_forward") {
+      sessionStorage.removeItem(RECOVERY_POINTER);
+      return null;
+    }
     const key = sessionStorage.getItem(RECOVERY_POINTER);
     if (!key) return null;
     const raw = localStorage.getItem(key);
