@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { Project } from "./project";
 import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
@@ -1233,71 +1233,71 @@ export function App() {
   }, []);
 
   // ---------- keyboard ----------
+  const onKey = useEffectEvent((e: KeyboardEvent) => {
+    if (e.defaultPrevented) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("input,textarea,select,[contenteditable=true]")) return;
+    if (e.key === "Escape") {
+      if (helpOpen) { setHelpOpen(false); e.preventDefault(); return; }
+      if (menuOpen) { setMenuOpen(false); e.preventDefault(); return; }
+      if (bpmOpen) { setBpmOpen(false); e.preventDefault(); return; }
+      if (centList.clickable) { centList.close(true); e.preventDefault(); return; }
+      if (magnetList.clickable) { magnetList.close(true); e.preventDefault(); return; }
+    }
+    if (helpOpen || menuOpen || bpmOpen || centList.clickable || magnetList.clickable || target?.closest("[aria-modal=true]")) return;
+    if (e.code === "Space" && target?.closest("button,[role=button],[role=option]")) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.code === "Space") {
+      e.preventDefault();
+      togglePlay();
+    } else if (mod && (e.key === "z" || e.key === "Z")) {
+      e.preventDefault();
+      if (e.shiftKey) redo();
+      else undo();
+    } else if (mod && (e.key === "y" || e.key === "Y")) {
+      e.preventDefault();
+      redo();
+    } else if (mod && (e.key === "x" || e.key === "X")) {
+      if (selectedIds.length > 0) {
+        e.preventDefault();
+        copyNotes(selectedIds);
+        deleteSelected();
+      }
+    } else if (mod && (e.key === "c" || e.key === "C")) {
+      if (selectedIds.length > 0) {
+        e.preventDefault();
+        copyNotes(selectedIds);
+      }
+    } else if (mod && (e.key === "v" || e.key === "V")) {
+      e.preventDefault();
+      pasteNotes();
+    } else if (mod && (e.key === "d" || e.key === "D")) {
+      e.preventDefault();
+      duplicateSelected();
+    } else if (mod && (e.key === "a" || e.key === "A")) {
+      e.preventDefault();
+      const ids = project.notes.map((n) => n.id);
+      setSelectedIds(ids);
+      setPrimaryId(ids[0] ?? null);
+    } else if (e.key === "Delete" || e.key === "Backspace") {
+      if (selectedIds.length > 0) {
+        e.preventDefault();
+        deleteSelected();
+      } else if (selectedTextId) {
+        e.preventDefault();
+        deleteText(selectedTextId);
+      }
+    } else if (e.key === "Escape") {
+      setSelectedIds([]);
+      setPrimaryId(null);
+      setSelectedTextId(null);
+      setEditingTextId(null);
+    }
+  });
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest("input,textarea,select,[contenteditable=true]")) return;
-      if (e.key === "Escape") {
-        if (helpOpen) { setHelpOpen(false); e.preventDefault(); return; }
-        if (menuOpen) { setMenuOpen(false); e.preventDefault(); return; }
-        if (bpmOpen) { setBpmOpen(false); e.preventDefault(); return; }
-        if (centList.clickable) { centList.close(true); e.preventDefault(); return; }
-        if (magnetList.clickable) { magnetList.close(true); e.preventDefault(); return; }
-      }
-      if (helpOpen || menuOpen || bpmOpen || centList.clickable || magnetList.clickable || target?.closest("[aria-modal=true]")) return;
-      if (e.code === "Space" && target?.closest("button,[role=button],[role=option]")) return;
-      const mod = e.ctrlKey || e.metaKey;
-      if (e.code === "Space") {
-        e.preventDefault();
-        togglePlay();
-      } else if (mod && (e.key === "z" || e.key === "Z")) {
-        e.preventDefault();
-        if (e.shiftKey) redo();
-        else undo();
-      } else if (mod && (e.key === "y" || e.key === "Y")) {
-        e.preventDefault();
-        redo();
-      } else if (mod && (e.key === "x" || e.key === "X")) {
-        if (selectedIds.length > 0) {
-          e.preventDefault();
-          copyNotes(selectedIds);
-          deleteSelected();
-        }
-      } else if (mod && (e.key === "c" || e.key === "C")) {
-        if (selectedIds.length > 0) {
-          e.preventDefault();
-          copyNotes(selectedIds);
-        }
-      } else if (mod && (e.key === "v" || e.key === "V")) {
-        e.preventDefault();
-        pasteNotes();
-      } else if (mod && (e.key === "d" || e.key === "D")) {
-        e.preventDefault();
-        duplicateSelected();
-      } else if (mod && (e.key === "a" || e.key === "A")) {
-        e.preventDefault();
-        const ids = project.notes.map((n) => n.id);
-        setSelectedIds(ids);
-        setPrimaryId(ids[0] ?? null);
-      } else if (e.key === "Delete" || e.key === "Backspace") {
-        if (selectedIds.length > 0) {
-          e.preventDefault();
-          deleteSelected();
-        } else if (selectedTextId) {
-          e.preventDefault();
-          deleteText(selectedTextId);
-        }
-      } else if (e.key === "Escape") {
-        setSelectedIds([]);
-        setPrimaryId(null);
-        setSelectedTextId(null);
-        setEditingTextId(null);
-      }
-    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, []);
 
   if (loadError) {
     return (
