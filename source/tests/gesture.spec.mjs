@@ -103,8 +103,8 @@ async function touchFixture(browser,fixture) {
   const context=await browser.newContext({viewport:{width:390,height:844},hasTouch:true,isMobile:true});
   const page=await context.newPage();
   await page.addInitScript(({key,fixture})=>{
-    localStorage.setItem(key,JSON.stringify({updatedAt:null,project:{bpm:120,notes:[{id:'anchor',midi:60,start:4,duration:4,cents:33}],texts:[],strokes:[]}}));
-    localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:18,rowH:20,sl:fixture.sl,st:800,snapIdx:1}));
+    if (!localStorage.getItem(key)) localStorage.setItem(key,JSON.stringify({updatedAt:null,project:{bpm:120,notes:[{id:'anchor',midi:60,start:4,duration:4,cents:33}],texts:[],strokes:[]}}));
+    if (!localStorage.getItem('jianyi-daw-pianororu:view')) localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:18,rowH:20,sl:fixture.sl,st:800,snapIdx:1}));
   },{key,fixture});
   await open(page);
   const cdp=await context.newCDPSession(page);
@@ -128,8 +128,10 @@ test('V01 real single-touch move and right-edge resize preserve note identity an
     await send('touchMove',[{...edge,x:edge.x+36}]);
     await send('touchEnd',[]);
     await expect.poll(async()=> (await get())[0]).toMatchObject({id:'anchor',start:6,midi:61,duration:6,cents:33});
+    const saved=await anchor.boundingBox();
     await page.reload();
     await expect(anchor).toBeVisible();
+    expect((await anchor.boundingBox()).width).toBeCloseTo(saved.width,0);
     expect(await get()).toEqual([{id:'anchor',start:6,midi:61,duration:6,cents:33}]);
   }finally{await context.close();}
 });
