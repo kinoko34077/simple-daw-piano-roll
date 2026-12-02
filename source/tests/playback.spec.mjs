@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { makePlan, eventsIn, positionAt, envelopeTimes } from '../client/src/playback.ts';
+import { makePlan, eventsIn, positionAt, envelopeTimes, moveLoopEdge } from '../client/src/playback.ts';
 
 const n = (start,duration,midi=60,cents=0) => ({id:String(start)+':'+midi,start,duration,midi,cents});
 const project = (notes,bpm=120) => ({notes,bpm,texts:[],strokes:[]});
@@ -89,4 +89,57 @@ test('browser applies BPM and cents changes to the playing plan without resettin
   await expect.poll(()=>page.evaluate(hz=>window.__voices.some(v=>Math.abs(v.hz-hz)<0.01),expected)).toBe(true);
   await expect(page.getByRole('button',{name:'一時停止',exact:true})).toBeVisible();
   await page.getByRole('button',{name:'停止',exact:true}).click();
+});
+
+test('loop edge controls share bounds and preserve identity for no-op updates',()=>{
+  const range={start:0,end:128};
+  expect(moveLoopEdge(range,'start',-1)).toBe(range);
+  expect(moveLoopEdge(range,'end',129)).toBe(range);
+  expect(moveLoopEdge(range,'start',128)).toEqual({start:127,end:128});
+  expect(moveLoopEdge(range,'end',0)).toEqual({start:0,end:1});
+  const short={start:31,end:32};
+  expect(moveLoopEdge(short,'start',32)).toBe(short);
+  expect(moveLoopEdge(short,'end',31)).toBe(short);
+  expect(moveLoopEdge(short,'start',30)).toEqual({start:30,end:32});
+  expect(moveLoopEdge(short,'end',33)).toEqual({start:31,end:33});
+});
+
+test('unchanged and inactive loop edge edits do not reschedule the sounding note',async({page})=>{
+  await page.setViewportSize({width:390,height:844});
+  await page.addInitScript(data=>{
+    localStorage.setItem('simple-daw-piano-roll:project:v1',JSON.stringify({project:data,updatedAt:null}));
+    localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:2,rowH:20,sl:0,loop:true,loopRange:{start:0,end:64}}));
+    window.__loopVoiceStarts=0;
+    const start=OscillatorNode.prototype.start;
+    OscillatorNode.prototype.start=function(when){
+      if(typeof when==='number'&&this.type==='sawtooth')window.__loopVoiceStarts++;
+      return start.apply(this,arguments);
+    };
+  },project([n(0,128)],40));
+  await page.goto('./');
+  const start=page.getByRole('slider',{name:/^ループ開始位置ハンドル/});
+  const end=page.getByRole('slider',{name:/^ループ終了位置ハンドル/});
+  const starts=()=>page.evaluate(()=>window.__loopVoiceStarts);
+  const frames=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  await page.getByRole('button',{name:'再生',exact:true}).click();
+  await expect.poll(starts).toBe(1);
+  await start.press('ArrowLeft');await start.press('ArrowLeft');
+  await expect(start).toHaveAttribute('aria-valuenow','0');
+  const b=await start.boundingBox();
+  await page.mouse.move(b.x+b.width/2,b.y+b.height/2);
+  await page.mouse.down();await page.mouse.move(b.x+b.width/2+.2,b.y+b.height/2);await page.mouse.up();
+  await page.getByRole('button',{name:/^メニュー\(音量/}).click();
+  await page.getByRole('button',{name:'ループ開始を1ステップ前へ'}).click();
+  await page.keyboard.press('Escape');
+  await frames();expect(await starts()).toBe(1);
+  await end.press('ArrowLeft');
+  await expect(end).toHaveAttribute('aria-valuenow','63');
+  await expect.poll(starts).toBe(2);
+  await page.getByRole('button',{name:'ループ再生(範囲指定あり)'}).click();
+  await expect.poll(starts).toBe(3);
+  await end.press('ArrowLeft');
+  await expect(end).toHaveAttribute('aria-valuenow','62');
+  await frames();expect(await starts()).toBe(3);
+  await page.getByRole('button',{name:'停止',exact:true}).click();
+  expect(await page.evaluate(()=>JSON.parse(localStorage.getItem('jianyi-daw-pianororu:view')).loopRange)).toEqual({start:0,end:62});
 });
