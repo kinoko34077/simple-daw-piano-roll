@@ -35,6 +35,12 @@ export function loadView(): ViewState {
   try { const raw = localStorage.getItem(VIEW_LS_KEY); return raw ? parseView(JSON.parse(raw)) : {}; } catch { return {}; }
 }
 export function persistView(patch: ViewState): boolean {
-  try { localStorage.setItem(VIEW_LS_KEY, JSON.stringify({ ...loadView(), ...parseView(patch) })); return true; }
-  catch { return false; }
+  try {
+    const raw = localStorage.getItem(VIEW_LS_KEY);
+    let previous: ViewState = {};
+    try { if (raw) previous = parseView(JSON.parse(raw)); } catch { /* restore valid preferences */ }
+    const next = JSON.stringify(parseView({ ...previous, ...parseView(patch) }));
+    if (next !== raw) localStorage.setItem(VIEW_LS_KEY, next);
+    return true;
+  } catch { return false; }
 }

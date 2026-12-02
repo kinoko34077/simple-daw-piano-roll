@@ -61,3 +61,49 @@ test('short loop handles remain separately reachable',async({page})=>{
   const a=await start.boundingBox(),b=await end.boundingBox();expect(a.width).toBe(28);expect(b.width).toBe(28);expect(a.x+a.width).toBeLessThanOrEqual(b.x+0.5);
   await end.focus();await page.keyboard.press('ArrowRight');await expect(end).toHaveAttribute('aria-valuenow','4');
 });
+
+test('one delete control is available with cents bar open or dismissed; old note menu is gone',async({page})=>{
+  await open(page,390);
+  await page.mouse.click(100,450);
+  const note=page.locator('[data-note-id]').last();
+  const sheet=page.getByRole('dialog',{name:/^セント調整 /}),del=page.getByRole('button',{name:'選択ノートを削除',exact:true});
+  await expect(sheet).toBeVisible();await expect(del).toHaveCount(1);
+  await expect(sheet.getByRole('button',{name:'選択ノートを削除',exact:true})).toBeVisible();
+  const b=await note.boundingBox();await page.mouse.dblclick(b.x+8,b.y+b.height/2);
+  await expect(page.getByRole('menu',{name:/^ノートメニュー/})).toHaveCount(0);
+  await expect(note).toHaveAttribute('aria-pressed','true');
+  await sheet.getByRole('button',{name:'セント調整を閉じる'}).click();
+  await expect(sheet).not.toBeVisible();await expect(del).toHaveCount(1);
+  await del.click();await expect(page.locator('[data-note-id]')).toHaveCount(24);
+  await page.getByRole('button',{name:'元に戻す',exact:true}).click();
+  await expect(page.locator('[data-note-id]')).toHaveCount(25);
+});
+
+test('eraser clears selection of deleted notes and does not destroy hidden annotations',async({page})=>{
+  const fixture={bpm:120,notes:[{id:'anchor',midi:60,start:4,duration:4,cents:33}],texts:[{id:'memo',x:3,y:60,text:'保全',color:'#FFFFFF',size:14}],strokes:[]};
+  await page.addInitScript(({key,fixture})=>{
+    if(!localStorage.getItem(key))localStorage.setItem(key,JSON.stringify({updatedAt:null,project:fixture}));
+    localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:18,rowH:20,sl:0,st:800,snapIdx:1}));
+  },{key,fixture});await open(page,390);
+  const note=page.locator('[data-note-id="anchor"]'),b=await note.boundingBox();
+  await page.mouse.click(b.x+10,b.y+8);
+  const selected=page.getByRole('group',{name:'選択中のノート操作'});
+  await expect(selected).toBeVisible();
+  await page.getByRole('button',{name:/^ツール: 消しゴム/}).click();
+  const p=await note.boundingBox();await page.mouse.click(p.x+10,p.y+8);
+  await expect(note).toHaveCount(0);await expect(selected).toHaveCount(0);
+  const stored=()=>page.evaluate(k=>JSON.parse(localStorage.getItem(k)).project,key);
+  await expect.poll(async()=> (await stored()).notes.length).toBe(0);
+  const memo=page.getByRole('button',{name:'テキストメモ: 保全'}),m=await memo.boundingBox();
+  const toggle=page.getByRole('button',{name:'メモ・手書きの表示切替'});
+  await toggle.click();await expect(memo).toHaveCount(0);
+  const before=await page.evaluate(k=>localStorage.getItem(k),key);
+  await page.mouse.click(m.x+4,m.y+8);
+  expect(await page.evaluate(k=>localStorage.getItem(k),key)).toBe(before);
+  await toggle.click();await expect(memo).toBeVisible();
+  const visible=await memo.boundingBox();await page.mouse.click(visible.x+4,visible.y+8);
+  await expect(memo).toHaveCount(0);
+  await expect.poll(async()=> (await stored()).texts.length).toBe(0);
+  await page.getByRole('button',{name:'元に戻す',exact:true}).click();
+  await expect(memo).toBeVisible();
+});

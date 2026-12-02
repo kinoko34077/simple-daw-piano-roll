@@ -232,3 +232,33 @@ test('a journal already identical to the canonical value never resurfaces after 
   await expect.poll(async()=>JSON.parse(await getRaw(page)||'null')?.project.notes.length).toBe(26);
   expect(await page.evaluate(k=>localStorage.getItem(k+':pending:completed-test'),key)).toBe(null);
 });
+
+test('unchanged cent, tempo and drag roundtrip do not create saves or undo entries',async({page})=>{
+  const fixture={bpm:120,notes:[{id:'anchor',midi:60,start:4,duration:4,cents:33}],texts:[],strokes:[]};
+  await page.setViewportSize({width:390,height:844});
+  await page.addInitScript(({key,fixture})=>{
+    if(!localStorage.getItem(key))localStorage.setItem(key,JSON.stringify({updatedAt:null,project:fixture}));
+    localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:18,rowH:20,sl:0,st:800,snapIdx:1}));
+  },{key,fixture});await open(page);
+  const before=await getRaw(page),undo=page.getByRole('button',{name:'元に戻す',exact:true});
+  const anchor=page.locator('[data-note-id="anchor"]'),b=await anchor.boundingBox();
+  await page.mouse.click(b.x+10,b.y+8);
+  const cents=page.getByRole('button',{name:/^セント \+33¢/});await cents.click();
+  const field=page.getByRole('spinbutton',{name:'セント調整 (¢)'});
+  await field.fill('33');await field.press('Enter');
+  await expect(undo).toBeDisabled();
+  await page.getByRole('button',{name:/^BPM 120/}).click();
+  const bpm=page.getByRole('spinbutton',{name:'BPM',exact:true});await bpm.fill('120');await bpm.press('Enter');
+  await page.getByRole('button',{name:'BPM調整を閉じる'}).click();
+  await expect(undo).toBeDisabled();
+  const p=await anchor.boundingBox(),x=p.x+10,y=p.y+8;
+  await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(x+36,y);
+  await expect.poll(async()=> (await anchor.boundingBox()).x).toBeGreaterThan(p.x+30);
+  await page.mouse.move(x,y);await page.mouse.up();
+  await expect.poll(async()=> (await anchor.boundingBox()).x).toBeCloseTo(p.x,0);
+  await expect(undo).toBeDisabled();expect(await getRaw(page)).toBe(before);
+  await cents.click();await field.fill('50');await field.press('Enter');
+  await expect.poll(async()=>JSON.parse(await getRaw(page)).project.notes[0].cents).toBe(50);
+  await expect(undo).toBeEnabled();await undo.click();
+  await expect.poll(async()=>JSON.parse(await getRaw(page)).project).toEqual(fixture);
+});

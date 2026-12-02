@@ -30,6 +30,17 @@ const read = () => {
 const readProjectRaw=()=>{try{return localStorage.getItem(PROJECT_STORAGE_KEY);}catch{return undefined;}};
 const same = (a: Project,b: Project) => a === b ||
   (a.bpm === b.bpm && a.notes === b.notes && a.strokes === b.strokes && a.texts === b.texts);
+// At the transaction boundary, a move out and back or an unchanged
+// input is not an edit. Stored strokes are immutable; their points
+// are shared until a stroke is replaced.
+const sameItems = <T extends object>(a: T[], b: T[]) => a === b ||
+  (a.length === b.length && a.every((item,i) => {
+    const other = b[i];
+    return item === other || (other !== undefined &&
+      (Object.keys(item) as (keyof T)[]).every(k => item[k] === other[k]));
+  }));
+const sameContent = (a: Project, b: Project) => same(a,b) ||
+  (a.bpm === b.bpm && sameItems(a.notes,b.notes) && sameItems(a.texts,b.texts) && sameItems(a.strokes,b.strokes));
 export function useProjectState() {
   const [initial] = useState(read);
   const [project, render] = useState(initial.project);
@@ -119,7 +130,11 @@ export function useProjectState() {
     } catch (e) { saving.current = false; fail(e); }
   };
   const record = (before: Project, after: Project) => {
-    if (same(before,after)) { publish(before); return; }
+    if (sameContent(before,after)) {
+      if (projectRef.current !== before) publish(before);
+      return;
+    }
+    if (projectRef.current !== after) publish(after);
     history.current.past.push(before);
     if (history.current.past.length > 100) history.current.past.shift();
     history.current.future = [];
@@ -143,8 +158,8 @@ export function useProjectState() {
     if (!loaded.current) return;
     const before=projectRef.current, next=typeof update==="function" ? update(before) : update;
     if (same(before,next)) return;
-    publish(next);
-    if (!active.current) record(before,next);
+    if (active.current) publish(next);
+    else record(before,next);
   };
   const settle = () => {
     const edit=active.current;

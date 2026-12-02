@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, validGeometry } from '../client/src/edit.ts';
+import { createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, validGeometry, mapChanged, patchItem, noteAt } from '../client/src/edit.ts';
 
 const n=(id,start,duration,midi)=>({id,start,duration,midi,cents:33});
 test('note creation, resize and snap respect the roll and true off mode',()=>{
@@ -55,4 +55,20 @@ test('browser magnet none keeps free positions and last-cell notes within eight 
   const edge=(await getNotes())[1];
   expect(edge.start).toBeGreaterThan(127);
   expect(edge.start+edge.duration).toBeCloseTo(128,6);
+});
+
+test('unchanged patches and quantization retain the original collection',()=>{
+  const notes=[n('a',4,4,60),n('b',8,4,63)];
+  expect(quantizeSelected(notes,['a'],1)).toBe(notes);
+  expect(mapChanged(notes,x=>patchItem(x,{cents:33}))).toBe(notes);
+  const changed=mapChanged(notes,x=>x.id==='a'?patchItem(x,{cents:50}):x);
+  expect(changed).not.toBe(notes);expect(changed[1]).toBe(notes[1]);expect(changed[0].cents).toBe(50);
+});
+
+test('note hit testing preserves topmost order and half-open note intervals',()=>{
+  const notes=[n('a',4,4,60),n('b',4,2,60)];
+  expect(noteAt(notes,60,5)?.id).toBe('b');
+  expect(noteAt(notes,60,6)?.id).toBe('a');
+  expect(noteAt(notes,60,8)).toBeUndefined();
+  expect(noteAt(notes,61,5)).toBeUndefined();
 });

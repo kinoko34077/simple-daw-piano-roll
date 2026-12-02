@@ -7,7 +7,7 @@ import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry } from "./timeline";
 import { makePlan, positionAt, eventsIn, envelopeTimes, type Plan } from "./playback";
 import { createVoice, releaseVoice, playbackGain, scrubGain, type Voice } from "./audio";
-import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, type Note } from "./edit";
+import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, noteAt, lastWhere, type Note } from "./edit";
 import {
   IconCheck,
   IconChevronDown,
@@ -108,6 +108,17 @@ const noteName = (midi: number) => `${NOTE_NAMES[midi % 12] ?? "?"}${Math.floor(
 const isBlack = (midi: number) => [1, 3, 6, 8, 10].includes(midi % 12);
 const freqOf = (midi: number, cents: number) =>
   440 * Math.pow(2, (midi - 69) / 12 + cents / 1200);
+const listValueAtPoint = (pop: HTMLElement | null, key: "cent" | "snap", x: number, y: number): number | null => {
+  if (!pop) return null;
+  for (const el of Array.from(pop.querySelectorAll<HTMLElement>(`[data-${key}]`))) {
+    const r = el.getBoundingClientRect();
+    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      const v = Number(el.dataset[key]);
+      return Number.isFinite(v) ? v : null;
+    }
+  }
+  return null;
+};
 const fmtBeats = (steps: number) => {
   const b = steps / STEPS_PER_BEAT;
   return Number.isInteger(b) ? String(b) : b.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
@@ -161,7 +172,6 @@ export function App() {
   const [currentStroke, setCurrentStroke] = useState<Stroke | null>(null);
   const [confirmClear, setConfirmClear] = useState<null | "notes" | "memos">(null);
   const [selRect, setSelRect] = useState<SelRect | null>(null);
-  const [noteMenuId, setNoteMenuId] = useState<string | null>(null);
   const [hasClipboard, setHasClipboard] = useState(false);
   const [showMemos, setShowMemos] = useState(initialView.showMemos ?? true);
   const [dragTip, setDragTip] = useState<{ x: number; y: number; text: string } | null>(null);
@@ -457,10 +467,7 @@ export function App() {
       osc.start();
       scrubVoicesRef.current.set(n.id, { osc, gain: g });
     }
-    setScrubIds((prev) => {
-      const key = (a: string[]) => [...a].sort().join(",");
-      return key(prev) === key([...activeIds]) ? prev : [...activeIds];
-    });
+    setScrubIds(prev => prev.length === activeIds.size && prev.every(id => activeIds.has(id)) ? prev : [...activeIds]);
   };
 
   // Turning scrub audition off (or unmounting) silences it immediately.
@@ -711,9 +718,10 @@ export function App() {
     }, 150);
   };
   const selectedNote = project.notes.find((n) => n.id === primaryId) ?? null;
+  const centsBarOpen = selectedNote !== null && sheetDismissedFor !== selectedNote.id;
   const selectedText = project.texts.find((t) => t.id === selectedTextId) ?? null;
   const updateText = (id: string, patch: Partial<TextMemo>) =>
-    setProject((p) => ({ ...p, texts: p.texts.map((t) => (t.id === id ? { ...t, ...patch } : t)) }));
+    setProject(p => ({ ...p, texts: mapChanged(p.texts, t => t.id === id ? patchItem(t, patch) : t) }));
   const deleteText = (id: string) => {
     setProject((p) => ({ ...p, texts: p.texts.filter((t) => t.id !== id) }));
     if (selectedTextId === id) setSelectedTextId(null);
@@ -725,21 +733,18 @@ export function App() {
   const snapStep = snapOn ? divStep : 0;
 
   const updateNote = (id: string, patch: Partial<Note>) =>
-    setProject((p) => ({ ...p, notes: p.notes.map((n) => (n.id === id ? { ...n, ...patch } : n)) }));
+    setProject(p => ({ ...p, notes: mapChanged(p.notes, n => n.id === id ? patchItem(n, patch) : n) }));
   const deleteNote = (id: string) => {
     setProject((p) => ({ ...p, notes: p.notes.filter((n) => n.id !== id) }));
     setSelectedIds((ids) => ids.filter((x) => x !== id));
-    if (primaryId === id) setPrimaryId(null);
-    if (noteMenuId === id) setNoteMenuId(null);
+    setPrimaryId(cur => cur === id ? selectedIds.find(other => other !== id &&
+      projectRef.current.notes.some(n => n.id === other)) ?? null : cur);
   };
   // Cents edits from the inspector apply to every selected note.
   const applyCents = (cents: number) => {
-    const ids = selectedIds.length > 0 ? selectedIds : primaryId ? [primaryId] : [];
-    if (ids.length === 0) return;
-    setProject((p) => ({
-      ...p,
-      notes: p.notes.map((n) => (ids.includes(n.id) ? { ...n, cents } : n)),
-    }));
+    const ids = new Set(selectedIds.length > 0 ? selectedIds : primaryId ? [primaryId] : []);
+    if (!ids.size) return;
+    setProject(p => ({ ...p, notes: mapChanged(p.notes, n => ids.has(n.id) ? patchItem(n, { cents }) : n) }));
   };
 
   // ---------- cents bar: inline edit + press-and-drag preset list ----------
@@ -750,19 +755,7 @@ export function App() {
   // Which preset (if any) is under the point? The list opens upward
   // from the row-2 button; points outside it (the button itself, or
   // anywhere else) mean "no selection" = releasing there cancels.
-  const centAtPoint = (x: number, y: number): number | null => {
-    const pop = centPopRef.current;
-    if (!pop) return null;
-    const items = Array.from(pop.querySelectorAll<HTMLElement>("[data-cent]"));
-    for (const el of items) {
-      const r = el.getBoundingClientRect();
-      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
-        const v = Number(el.dataset.cent);
-        return Number.isFinite(v) ? v : null;
-      }
-    }
-    return null;
-  };
+  const centAtPoint = (x: number, y: number) => listValueAtPoint(centPopRef.current, "cent", x, y);
   const centPressStart = (e: ReactPointerEvent<HTMLButtonElement>) => {
     const n = selectedNote;
     if (!n) return;
@@ -807,27 +800,27 @@ export function App() {
   };
   const deleteSelected = () => {
     if (selectedIds.length === 0) return;
-    const ids = selectedIds;
-    setProject((p) => ({ ...p, notes: p.notes.filter((n) => !ids.includes(n.id)) }));
+    const ids = new Set(selectedIds);
+    setProject((p) => ({ ...p, notes: p.notes.filter((n) => !ids.has(n.id)) }));
     setSelectedIds([]);
     setPrimaryId(null);
-    setNoteMenuId(null);
   };
 
   // ---------- undo / redo ----------
   const pruneSelectionTo = (p: Project) => {
-    setSelectedIds((ids) => ids.filter((id) => p.notes.some((n) => n.id === id)));
-    setPrimaryId((cur) => (cur && p.notes.some((n) => n.id === cur) ? cur : null));
+    const ids = new Set(p.notes.map(n => n.id));
+    setSelectedIds((selected) => selected.filter(id => ids.has(id)));
+    setPrimaryId(cur => cur && ids.has(cur) ? cur : selectedIds.find(id => ids.has(id)) ?? null);
     setSelectedTextId((cur) => (cur && p.texts.some((t) => t.id === cur) ? cur : null));
-    setNoteMenuId(null);
   };
   const undo = () => { const p=undoProject(); if (p) pruneSelectionTo(p); };
   const redo = () => { const p=redoProject(); if (p) pruneSelectionTo(p); };
 
   // ---------- copy / paste ----------
   const copyNotes = (ids: string[]) => {
+    const selected = new Set(ids);
     const items = project.notes
-      .filter((n) => ids.includes(n.id))
+      .filter(n => selected.has(n.id))
       .map((n) => ({ midi: n.midi, start: n.start, duration: n.duration, cents: n.cents }));
     if (items.length === 0) return;
     clipboardRef.current = items;
@@ -847,7 +840,7 @@ export function App() {
     if (clip) placeCopies(clip, playStepRef.current, snapStep);
   };
   const duplicateSelected = () => {
-    const items = project.notes.filter(n => selectedIds.includes(n.id));
+    const items = project.notes.filter(n => selectedSet.has(n.id));
     if (items.length) placeCopies(items, Math.max(...items.map(n => n.start + n.duration)));
   };
 
@@ -882,19 +875,7 @@ export function App() {
     magnetHiRef.current = v;
     setMagnetHi(v);
   };
-  const magnetAtPoint = (x: number, y: number): number | null => {
-    const pop = magnetPopRef.current;
-    if (!pop) return null;
-    const items = Array.from(pop.querySelectorAll<HTMLElement>("[data-snap]"));
-    for (const el of items) {
-      const r = el.getBoundingClientRect();
-      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
-        const v = Number(el.dataset.snap);
-        return Number.isFinite(v) ? v : null;
-      }
-    }
-    return null;
-  };
+  const magnetAtPoint = (x: number, y: number) => listValueAtPoint(magnetPopRef.current, "snap", x, y);
   const openMagnetList = () => {
     const r = magnetBtnRef.current?.getBoundingClientRect();
     if (r) {
@@ -1048,27 +1029,21 @@ export function App() {
   };
 
   const eraseAt = (x: number, y: number, stepFloat: number, midi: number) => {
-    setProject((p) => {
-      const noteHit = [...p.notes].reverse().find(
-        (n) => midi === n.midi && stepFloat >= n.start && stepFloat < n.start + n.duration,
-      );
-      if (noteHit) return { ...p, notes: p.notes.filter((n) => n.id !== noteHit.id) };
-      const textHit = [...p.texts].reverse().find((t) => {
-        const tx = t.x * STEPS_PER_BEAT * cellW;
-        const ty = (TOP_MIDI + 1 - t.y) * rowH;
-        return Math.abs(x - tx) < 90 && Math.abs(y - ty) < 16;
-      });
-      if (textHit) return { ...p, texts: p.texts.filter((t) => t.id !== textHit.id) };
-      const strokeHit = p.strokes.find((s) =>
-        s.points.some((pt) => {
-          const px = pt.x * STEPS_PER_BEAT * cellW;
-          const py = (TOP_MIDI + 1 - pt.y) * rowH;
-          return Math.hypot(px - x, py - y) < 12;
-        }),
-      );
-      if (strokeHit) return { ...p, strokes: p.strokes.filter((s) => s.id !== strokeHit.id) };
-      return p;
+    const p = projectRef.current;
+    const hit = noteAt(p.notes, midi, stepFloat);
+    if (hit) { deleteNote(hit.id); return; }
+    // Hidden annotations cannot be targeted by the visible eraser.
+    if (!showMemos) return;
+    const textHit = lastWhere(p.texts, t => {
+      const tx = t.x * STEPS_PER_BEAT * cellW;
+      const ty = (TOP_MIDI + 1 - t.y) * rowH;
+      return Math.abs(x - tx) < 90 && Math.abs(y - ty) < 16;
     });
+    if (textHit) { deleteText(textHit.id); return; }
+    const strokeHit = p.strokes.find(s => s.points.some(pt =>
+      Math.hypot(pt.x * STEPS_PER_BEAT * cellW - x, (TOP_MIDI + 1 - pt.y) * rowH - y) < 12
+    ));
+    if (strokeHit) setProject(current => ({ ...current, strokes: current.strokes.filter(s => s.id !== strokeHit.id) }));
   };
 
   const createNoteAt = (midi: number, stepFloat: number, dragEnd?: number): Note => {
@@ -1306,7 +1281,6 @@ export function App() {
   const onGridDown = (e: React.PointerEvent) => {
     if (!registerRollPointer(e, e.currentTarget as HTMLElement)) return;
     if (editingTextId) setEditingTextId(null);
-    setNoteMenuId(null);
     lastPointerRef.current = { x: e.clientX, y: e.clientY };
 
     const pos = posFromClient(e.clientX, e.clientY);
@@ -1314,7 +1288,7 @@ export function App() {
     pressTokenRef.current += 1;
     pressStartRef.current = { x: e.clientX, y: e.clientY };
     tapCandidateRef.current = null;
-    if (tool !== "note" && tool !== "select") completedTapRef.current = null;
+    if (tool !== "select") completedTapRef.current = null;
 
     if (tool === "hand") {
       // explicit one-finger pan mode (alternative to two-finger pan)
@@ -1328,9 +1302,7 @@ export function App() {
       return;
     }
     if (tool === "select") {
-      const hit = [...projectRef.current.notes].reverse().find(
-        (n) => pos.midi === n.midi && pos.stepFloat >= n.start && pos.stepFloat < n.start + n.duration,
-      );
+      const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat);
       tapCandidateRef.current = { tool, x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
       // drag immediately draws the range-selection rectangle
       dragRef.current = { kind: "select", x0: pos.x, y0: pos.y };
@@ -1360,9 +1332,7 @@ export function App() {
       return;
     }
     // note tool
-    const hit = [...project.notes].reverse().find(
-      (n) => pos.midi === n.midi && pos.stepFloat >= n.start && pos.stepFloat < n.start + n.duration,
-    );
+    const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat);
 
     tapCandidateRef.current = { tool: "note", x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
 
@@ -1469,14 +1439,9 @@ export function App() {
       const gmap = new Map(drag.group.map((g) => [g.id, g]));
       setProject((p) => ({
         ...p,
-        notes: p.notes.map((n) => {
+        notes: mapChanged(p.notes, n => {
           const g = gmap.get(n.id);
-          if (!g) return n;
-          return {
-            ...n,
-            start: Math.max(0, g.start + dS),
-            midi: g.midi + dM,
-          };
+          return g ? patchItem(n, { start: Math.max(0, g.start + dS), midi: g.midi + dM }) : n;
         }),
       }));
       // the held audition tone tracks the pitch under the drag in real
@@ -1505,12 +1470,10 @@ export function App() {
       return;
     }
     if (drag.kind === "textmove") {
-      setProject((p) => ({
-        ...p,
-        texts: p.texts.map((t) =>
-          t.id === drag.id ? { ...t, x: clamp(pos.beats - drag.offX, 0, TOTAL_BARS * BEATS_PER_BAR), y: clamp(pos.pitchFloat - drag.offY, BOTTOM_MIDI, TOP_MIDI + 1) } : t,
-        ),
-      }));
+      updateText(drag.id, {
+        x: clamp(pos.beats - drag.offX, 0, TOTAL_BARS * BEATS_PER_BAR),
+        y: clamp(pos.pitchFloat - drag.offY, BOTTOM_MIDI, TOP_MIDI + 1),
+      });
     }
   };
 
@@ -1582,13 +1545,13 @@ export function App() {
     const tap = tapCandidateRef.current;
     tapCandidateRef.current = null;
     if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= MOVE_THRESHOLD) {
-      const previous = completedTapRef.current;
       const pos = posFromClient(e.clientX, e.clientY);
-      const now = performance.now();
-      const double = previous && previous.tool === tap.tool &&
-        previous.noteId === tap.noteId && now - previous.time < 350 &&
-        Math.hypot(tap.x - previous.x, tap.y - previous.y) < 28;
       if (pos && tap.tool === "select") {
+        const previous = completedTapRef.current;
+        const now = performance.now();
+        const double = previous && previous.tool === tap.tool &&
+          previous.noteId === tap.noteId && now - previous.time < 350 &&
+          Math.hypot(tap.x - previous.x, tap.y - previous.y) < 28;
         if (double) {
           if (tap.noteId) deleteNote(tap.noteId);
           else createNoteAt(pos.midi, pos.stepFloat);
@@ -1601,13 +1564,11 @@ export function App() {
         setSelRect(null);
         dragRef.current = null;
       } else if (pos && tap.tool === "note") {
-        let noteId = tap.noteId;
         if (dragRef.current?.kind === "pending") {
-          noteId = createNoteAt(pos.midi, pos.stepFloat).id;
+          createNoteAt(pos.midi, pos.stepFloat);
           dragRef.current = null;
         }
-        if (double && noteId) setNoteMenuId(noteId);
-        completedTapRef.current = double ? null : { ...tap, noteId, time: now };
+        completedTapRef.current = null;
       }
     } else {
       completedTapRef.current = null;
@@ -1728,7 +1689,6 @@ export function App() {
         setPrimaryId(null);
         setSelectedTextId(null);
         setEditingTextId(null);
-        setNoteMenuId(null);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1817,9 +1777,9 @@ export function App() {
       {...tipProps(`tool-${t}`, label)}
       onClick={() => {
         if (tipClickGuard(`tool-${t}`)) return;
+        if (t !== tool) completedTapRef.current = null;
         setTool(t);
         setConfirmClear(null);
-        setNoteMenuId(null);
       }}
       className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[15px] ${
         tool === t ? "bg-[#b6f09c] text-black" : "bg-[var(--surface2)] text-[var(--text)]"
@@ -1870,7 +1830,6 @@ export function App() {
     stopPreview();
   };
 
-  const menuNote = noteMenuId ? project.notes.find((n) => n.id === noteMenuId) ?? null : null;
 
   // Metronome visual feedback: during the first part of each beat
   // while playing, the tempo button (and the metronome toggle inside
@@ -2100,8 +2059,8 @@ export function App() {
               {iconBtn("選択ノートをコピー", <IconCopy size={16} />, () => copyNotes(selectedIds))}
               {iconBtn("選択ノートを切り取り", <IconScissors size={16} />, () => { copyNotes(selectedIds); deleteSelected(); })}
               {iconBtn("選択ノートを複製", <IconCopyPlus size={16} />, duplicateSelected)}
-              {iconBtn("選択ノートを削除", <IconTrash size={16} />, deleteSelected)}
-              {iconBtn("選択を解除", <IconX size={16} />, () => { setSelectedIds([]); setPrimaryId(null); setNoteMenuId(null); })}
+              {!centsBarOpen && iconBtn("選択ノートを削除", <IconTrash size={16} />, deleteSelected)}
+              {iconBtn("選択を解除", <IconX size={16} />, () => { setSelectedIds([]); setPrimaryId(null); })}
             </span>
           )}
           {hasClipboard && iconBtn("ノートを貼り付け(再生位置へ)", <IconPaste size={16} />, pasteNotes)}
@@ -2301,7 +2260,6 @@ export function App() {
                     setProject((p) => ({ ...p, notes: [] }));
                     setSelectedIds([]);
                     setPrimaryId(null);
-                    setNoteMenuId(null);
                     setConfirmClear(null);
                     setMenuOpen(false);
                   } else setConfirmClear("notes");
@@ -2739,70 +2697,6 @@ export function App() {
                 />
               )}
 
-              {/* double-tap note menu */}
-              {menuNote && (
-                <div
-                  role="menu"
-                  aria-label={`ノートメニュー ${noteName(menuNote.midi)}`}
-                  className="absolute z-[9] w-52 rounded-lg border border-[var(--border)] bg-[var(--surface2)] p-2 shadow-xl"
-                  style={{
-                    left: clamp(menuNote.start * cellW, 0, Math.max(0, gridW - 216)),
-                    top:
-                      (TOP_MIDI - menuNote.midi) * rowH + rowH + 100 < gridH
-                        ? (TOP_MIDI - menuNote.midi) * rowH + rowH + 4
-                        : Math.max(0, (TOP_MIDI - menuNote.midi) * rowH - 100),
-                  }}
-                  onPointerDown={(e) => e.stopPropagation()}
-                >
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="font-mono text-sm font-bold text-[#ffb454]">
-                      {noteName(menuNote.midi)}
-                      {menuNote.cents !== 0 && (
-                        <span className="ml-1 text-xs">{menuNote.cents > 0 ? `+${menuNote.cents}` : menuNote.cents}¢</span>
-                      )}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="メニューを閉じる"
-                      onClick={() => setNoteMenuId(null)}
-                      className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--surface)] text-[var(--dim)]"
-                    >
-                      <IconX size={13} />
-                    </button>
-                  </div>
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      aria-label="このノートをコピー"
-                      onClick={() => { copyNotes([menuNote.id]); setNoteMenuId(null); }}
-                      className="flex-1 rounded-md bg-[var(--surface)] px-2 py-1.5 text-xs"
-                    >
-                      コピー
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="このノートを複製"
-                      onClick={() => {
-                        placeCopies([menuNote], menuNote.start + menuNote.duration);
-                        setNoteMenuId(null);
-                      }}
-                      className="flex-1 rounded-md bg-[var(--surface)] px-2 py-1.5 text-xs"
-                    >
-                      複製
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="このノートを削除"
-                      onClick={() => deleteNote(menuNote.id)}
-                      className="flex-1 rounded-md bg-red-500/20 px-2 py-1.5 text-xs text-red-300"
-                    >
-                      削除
-                    </button>
-                  </div>
-                  <button type="button" aria-label="このノートのセント調整を開く" onClick={() => { setSelectedIds([menuNote.id]); setPrimaryId(menuNote.id); setSheetDismissedFor(null); setNoteMenuId(null); }} className="mt-1.5 w-full rounded-md bg-[var(--surface)] px-2 py-1.5 text-xs">セント調整</button>
-                </div>
-              )}
-
               {/* text memos */}
               {showMemos && project.texts.map((t) => {
                 const left = Math.max(0, t.x * STEPS_PER_BEAT * cellW);
@@ -2952,7 +2846,7 @@ export function App() {
           highlight a preset (audition follows), release to commit
           once. A plain tap, or releasing outside the grid, changes
           nothing. */}
-      {selectedNote && sheetDismissedFor !== selectedNote.id && (
+      {selectedNote && centsBarOpen && (
         <div
           role="dialog"
           aria-label={`セント調整 ${noteName(selectedNote.midi)}`}
@@ -3278,7 +3172,7 @@ export function App() {
             <h3 className="mt-4 text-sm font-bold text-[#b6f09c]">ノート</h3>
             <ul className="mt-1 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--text)]">
               <li>音域は C-1〜B8(10オクターブ)です。開いた時は中央C(C4)付近が表示されます。</li>
-              <li>ノートツール: タップでノート追加。ドラッグで移動、右端ドラッグで長さ変更。ノートをダブルタップするとメニュー(コピー / 複製 / 削除 / セント)が開きます。</li>
+              <li>ノートツール: タップでノート追加。ドラッグで移動、右端ドラッグで長さ変更。ノートを選ぶと上段の選択操作と下段のセント調整を使えます。</li>
               <li>選択ツール(マウスポインタのアイコン): シングルタップは選択 / 選択解除、ドラッグで範囲選択です。何もない所をダブルタップするとその位置にノートを置き、既にあるノートをダブルタップするとそのノートを消去します。</li>
               <li>長押ししてからドラッグすると範囲選択。一括移動やコピー・切り取り・貼り付けができます。</li>
               <li>試聴音は押している間だけ鳴り、ドラッグ中は今のピッチ+セントに追従します。離すとすぐ止まります(固定長ではありません)。</li>
