@@ -5,6 +5,7 @@ import { api } from "./api";
 import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS } from "./timeline";
 import { makePlan, positionAt, eventsIn, envelopeTimes, type Plan } from "./playback";
+import { TOP_MIDI, BOTTOM_MIDI, FREE_NUDGE, createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, type Note } from "./edit";
 import {
   IconCheck,
   IconChevronDown,
@@ -44,7 +45,6 @@ import {
 } from "./icons";
 
 // ---------- types ----------
-type Note = { id: string; midi: number; start: number; duration: number; cents: number };
 type Pt = { x: number; y: number };
 type Stroke = { id: string; color: string; width: number; points: Pt[] };
 type TextMemo = { id: string; x: number; y: number; text: string; color: string; size: number };
@@ -52,8 +52,6 @@ type Tool = "select" | "note" | "hand" | "pen" | "text" | "erase";
 type SelRect = { x0: number; y0: number; x1: number; y1: number };
 
 // ---------- constants ----------
-const TOP_MIDI = 119; // B8
-const BOTTOM_MIDI = 0; // C-1
 const ROWS = TOP_MIDI - BOTTOM_MIDI + 1;
 const KEY_W = 44;
 const RULER_H = 22;
@@ -168,7 +166,7 @@ type Drag =
       origMidi: number;
       lastDS: number;
       lastDM: number;
-      group: { id: string; start: number; midi: number }[];
+      group: Note[];
     }
   | { kind: "resize"; id: string }
   | { kind: "pen" }
@@ -313,7 +311,7 @@ export function App() {
   // a double-tap on empty space places a note and a double-tap on a
   // note deletes it.
   const selTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
-  const clipboardRef = useRef<{ items: Omit<Note, "id">[]; minStart: number } | null>(null);
+  const clipboardRef = useRef<Omit<Note, "id">[] | null>(null);
   const projectRef = useRef(project);
   const historyRef = useRef<{ past: Project[]; future: Project[] }>({ past: [], future: [] });
   const lastCommittedRef = useRef<Project | null>(null);
@@ -810,7 +808,7 @@ export function App() {
   const gridW = TOTAL_STEPS * cellW;
   const gridH = ROWS * rowH;
   const divStep = SNAP_ITEMS[snapIdx]?.step ?? 1;
-  const snapEff = snapOn ? divStep : 0.25; // (none) = finest step grid for drags
+  const snapStep = snapOn ? divStep : 0;
 
   const updateNote = (id: string, patch: Partial<Note>) =>
     setProject((p) => ({ ...p, notes: p.notes.map((n) => (n.id === id ? { ...n, ...patch } : n)) }));
@@ -956,60 +954,39 @@ export function App() {
       .filter((n) => ids.includes(n.id))
       .map((n) => ({ midi: n.midi, start: n.start, duration: n.duration, cents: n.cents }));
     if (items.length === 0) return;
-    clipboardRef.current = { items, minStart: Math.min(...items.map((i) => i.start)) };
+    clipboardRef.current = items;
     setHasClipboard(true);
   };
-  const placeCopies = (items: Omit<Note, "id">[], minStart: number, anchor: number) => {
-    const fresh: Note[] = items.map((it) => {
-      const start = clamp(anchor + (it.start - minStart), 0, TOTAL_STEPS - 1);
-      return {
-        id: uid(),
-        midi: it.midi,
-        start,
-        duration: Math.min(it.duration, TOTAL_STEPS - start),
-        cents: it.cents,
-      };
-    });
-    if (fresh.length === 0) return;
-    setProject((p) => ({ ...p, notes: [...p.notes, ...fresh] }));
-    setSelectedIds(fresh.map((n) => n.id));
+  const placeCopies = (items: Omit<Note, "id">[], anchor: number, step = 0) => {
+    const copies = fitCopies(items, anchor, step);
+    if (!copies) return;
+    const fresh: Note[] = copies.map(n => ({ ...n, id: uid() }));
+    setProject(p => ({ ...p, notes: [...p.notes, ...fresh] }));
+    setSelectedIds(fresh.map(n => n.id));
     setPrimaryId(fresh[0]?.id ?? null);
     setSelectedTextId(null);
   };
   const pasteNotes = () => {
     const clip = clipboardRef.current;
-    if (!clip) return;
-    const anchor = clamp(Math.floor(playStepRef.current / snapEff) * snapEff, 0, TOTAL_STEPS - 1);
-    placeCopies(clip.items, clip.minStart, anchor);
+    if (clip) placeCopies(clip, playStepRef.current, snapStep);
   };
   const duplicateSelected = () => {
-    const items = project.notes
-      .filter((n) => selectedIds.includes(n.id))
-      .map((n) => ({ midi: n.midi, start: n.start, duration: n.duration, cents: n.cents }));
-    if (items.length === 0) return;
-    const minStart = Math.min(...items.map((i) => i.start));
-    const maxEnd = Math.max(...items.map((i) => i.start + i.duration));
-    placeCopies(items, minStart, clamp(maxEnd, 0, TOTAL_STEPS - 1));
+    const items = project.notes.filter(n => selectedIds.includes(n.id));
+    if (items.length) placeCopies(items, Math.max(...items.map(n => n.start + n.duration)));
   };
 
   // ---------- selection transforms / view helpers ----------
   const transposeSelected = (delta: number) => {
-    if (selectedIds.length === 0) return;
-    setProject((p) => ({
-      ...p,
-      notes: p.notes.map((n) =>
-        selectedIds.includes(n.id) ? { ...n, midi: clamp(n.midi + delta, BOTTOM_MIDI, TOP_MIDI) } : n,
-      ),
-    }));
+    setProject(p => {
+      const notes = translateSelected(p.notes, selectedIds, 0, delta);
+      return notes === p.notes ? p : { ...p, notes };
+    });
   };
   const nudgeSelected = (dir: 1 | -1) => {
-    if (selectedIds.length === 0) return;
-    setProject((p) => ({
-      ...p,
-      notes: p.notes.map((n) =>
-        selectedIds.includes(n.id) ? { ...n, start: clamp(n.start + dir * snapEff, 0, TOTAL_STEPS - n.duration) } : n,
-      ),
-    }));
+    setProject(p => {
+      const notes = translateSelected(p.notes, selectedIds, dir * (snapStep || FREE_NUDGE), 0);
+      return notes === p.notes ? p : { ...p, notes };
+    });
   };
   // ---------- magnet = quantize: press-and-drag list (FL labels) ----------
   // The magnet IS the quantize control — the same press-and-drag
@@ -1023,23 +1000,7 @@ export function App() {
   const applySnapItem = (idx: number) => {
     setSnapIdx(idx);
     const step = SNAP_ITEMS[idx]?.step ?? 0;
-    if (idx > 0 && step > 0 && selectedIds.length > 0) {
-      setProject((p) => ({
-        ...p,
-        notes: p.notes.map((n) =>
-          selectedIds.includes(n.id)
-            ? {
-                ...n,
-                start: clamp(
-                  Math.round((Math.round(n.start / step) * step) * 10000) / 10000,
-                  0,
-                  TOTAL_STEPS - 1,
-                ),
-              }
-            : n,
-        ),
-      }));
-    }
+    if (step > 0 && selectedIds.length) setProject(p => ({ ...p, notes: quantizeSelected(p.notes, selectedIds, step) }));
   };
   const updateMagnetHi = (v: number | null) => {
     magnetHiRef.current = v;
@@ -1218,9 +1179,10 @@ export function App() {
     });
   };
 
-  const createNoteAt = (midi: number, stepFloat: number): Note => {
-    const start = clamp(Math.floor(stepFloat / snapEff) * snapEff, 0, TOTAL_STEPS - 1);
-    const n: Note = { id: uid(), midi, start, duration: STEPS_PER_BEAT, cents: 0 };
+  const createNoteAt = (midi: number, stepFloat: number, dragEnd?: number): Note => {
+    const geometry = createGeometry(midi, stepFloat, snapStep);
+    const duration = dragEnd === undefined ? geometry.duration : resizeDuration(geometry.start, dragEnd, snapStep) ?? geometry.duration;
+    const n: Note = { id: uid(), ...geometry, duration, cents: 0 };
     setProject((p) => ({ ...p, notes: [...p.notes, n] }));
     setSelectedIds([n.id]);
     setPrimaryId(n.id);
@@ -1538,8 +1500,7 @@ export function App() {
         const groupIds =
           selectedIds.includes(hit.id) && selectedIds.length > 1 ? selectedIds : [hit.id];
         const group = project.notes
-          .filter((n) => groupIds.includes(n.id))
-          .map((n) => ({ id: n.id, start: n.start, midi: n.midi }));
+          .filter((n) => groupIds.includes(n.id));
         dragRef.current = {
           kind: "move",
           id: hit.id,
@@ -1603,7 +1564,7 @@ export function App() {
     if (drag.kind === "pending") {
       if (Math.hypot(pos.x - drag.x, pos.y - drag.y) > MOVE_THRESHOLD) {
         clearLongPress();
-        const n = createNoteAt(drag.midi, drag.stepFloat);
+        const n = createNoteAt(drag.midi, drag.stepFloat, pos.stepFloat);
         dragRef.current = { kind: "resize", id: n.id };
       }
       return;
@@ -1614,10 +1575,11 @@ export function App() {
     }
     if (drag.kind === "move") {
       if (Math.hypot(pos.x - drag.x0, pos.y - drag.y0) > MOVE_THRESHOLD) clearLongPress();
-      const targetStart = clamp(Math.round((pos.stepFloat - drag.offStep) / snapEff) * snapEff, 0, TOTAL_STEPS - 1);
-      const targetMidi = clamp(Math.round(pos.pitchFloat - drag.offPitch), BOTTOM_MIDI, TOP_MIDI);
-      const dS = targetStart - drag.origStart;
-      const dM = targetMidi - drag.origMidi;
+      const anchor = drag.group.find(n => n.id === drag.id);
+      if (!anchor) return;
+      const delta = dragDelta(drag.group, anchor, pos.stepFloat - drag.offStep, pos.pitchFloat - drag.offPitch, snapStep);
+      const dS = delta.time, dM = delta.pitch;
+      const targetStart = anchor.start + dS, targetMidi = anchor.midi + dM;
       if (dS === drag.lastDS && dM === drag.lastDM) return;
       const prevDM = drag.lastDM;
       drag.lastDS = dS;
@@ -1630,8 +1592,8 @@ export function App() {
           if (!g) return n;
           return {
             ...n,
-            start: clamp(g.start + dS, 0, TOTAL_STEPS - 1),
-            midi: clamp(g.midi + dM, BOTTOM_MIDI, TOP_MIDI),
+            start: Math.max(0, g.start + dS),
+            midi: g.midi + dM,
           };
         }),
       }));
@@ -1647,15 +1609,15 @@ export function App() {
       return;
     }
     if (drag.kind === "resize") {
-      const cur = project.notes.find((n) => n.id === drag.id);
+      const cur = projectRef.current.notes.find((n) => n.id === drag.id);
       if (!cur) return;
-      const end = clamp(Math.ceil(pos.stepFloat / snapEff) * snapEff, cur.start + snapEff, TOTAL_STEPS);
-      if (end - cur.start !== cur.duration) {
-        updateNote(drag.id, { duration: end - cur.start });
+      const duration = resizeDuration(cur.start, pos.stepFloat, snapStep);
+      if (duration !== null && duration !== cur.duration) {
+        updateNote(drag.id, { duration });
         setDragTip({
           x: cur.start * cellW,
           y: (TOP_MIDI - cur.midi) * rowH,
-          text: `${noteName(cur.midi)} ・ 長さ${fmtBeats(end - cur.start)}拍`,
+          text: `${noteName(cur.midi)} ・ 長さ${fmtBeats(duration)}拍`,
         });
       }
       return;

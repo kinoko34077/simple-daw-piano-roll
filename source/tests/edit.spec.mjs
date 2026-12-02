@@ -1,0 +1,56 @@
+import { test, expect } from '@playwright/test';
+import { createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, validGeometry } from '../client/src/edit.ts';
+
+const n=(id,start,duration,midi)=>({id,start,duration,midi,cents:33});
+test('note creation, resize and snap respect the roll and true off mode',()=>{
+  expect(createGeometry(60,1.37,0)).toMatchObject({start:1.37,duration:4});
+  const edge=createGeometry(60,127.9,0);
+  expect(edge.start).toBe(127.9);
+  expect(edge.start+edge.duration).toBeCloseTo(128,10);
+  expect(createGeometry(60,127.9,1).duration).toBe(1);
+  expect(resizeDuration(1.37,1.51,0)).toBeCloseTo(0.14,10);
+  expect(resizeDuration(127,128,16)).toBe(1);
+  expect(quantizeSelected([n('a',126,4,60)],['a'],16)[0]).toMatchObject({start:112,duration:4});
+});
+test('group translation never collapses pitch/time intervals or trims copies',()=>{
+  const group=[n('a',120,4,118),n('b',122,4,119)];
+  expect(translateSelected(group,['a','b'],0,1)).toBe(group);
+  expect(translateSelected(group,['a','b'],3,0)).toBe(group);
+  expect(dragDelta(group,group[0],127,119,1)).toEqual({time:2,pitch:0});
+  const copy=fitCopies(group,127,1);
+  expect(copy.map(x=>[x.start,x.duration,x.midi])).toEqual([[122,4,118],[124,4,119]]);
+  expect(copy.every(validGeometry)).toBe(true);
+  expect(translateSelected(group,['a','b'],1,-1).map(x=>[x.start,x.midi])).toEqual([[121,117],[123,118]]);
+});
+test('browser magnet none keeps free positions and last-cell notes within eight bars',async({page})=>{
+  const key='simple-daw-piano-roll:project:v1';
+  await page.setViewportSize({width:390,height:844});
+  await page.addInitScript(k=>localStorage.setItem(k,JSON.stringify({project:{bpm:120,notes:[],strokes:[],texts:[]},updatedAt:null})),key);
+  await page.goto('./');
+  const grid=page.getByRole('application',{name:'ピアノロール グリッド'});
+  await expect(grid).toBeVisible();
+  const magnet=page.getByRole('button',{name:/クオンタイズ\(磁石\) 現在/});
+  const button=await magnet.boundingBox();
+  await page.mouse.move(button.x+button.width/2,button.y+button.height/2);
+  await page.mouse.down();
+  const none=page.getByRole('option',{name:'(none)',exact:true});
+  await expect(none).toBeVisible();
+  const item=await none.boundingBox();
+  await page.mouse.move(item.x+item.width/2,item.y+item.height/2);
+  await page.mouse.up();
+  await expect(magnet).toHaveAttribute('aria-pressed','false');
+  const getNotes=()=>page.evaluate(k=>JSON.parse(localStorage.getItem(k)).project.notes,key);
+  const b=await grid.boundingBox(), x=Math.round(b.x+18*1.37);
+  await page.mouse.click(x,450);
+  await expect.poll(async()=> (await getNotes()).length).toBe(1);
+  const first=(await getNotes())[0];
+  expect(first.start).toBeCloseTo((x-b.x)/18,4);
+  expect(Math.abs(first.start-Math.round(first.start*4)/4)).toBeGreaterThan(0.01);
+  await page.locator('.roll-scroll').last().evaluate(e=>e.scrollLeft=e.scrollWidth);
+  const right=await grid.boundingBox();
+  await page.mouse.click(Math.floor(right.x+right.width-3),450);
+  await expect.poll(async()=> (await getNotes()).length).toBe(2);
+  const edge=(await getNotes())[1];
+  expect(edge.start).toBeGreaterThan(127);
+  expect(edge.start+edge.duration).toBeCloseTo(128,6);
+});

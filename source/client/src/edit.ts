@@ -1,0 +1,74 @@
+import type { Project } from "./project";
+import { TOTAL_STEPS, STEPS_PER_BEAT } from "./timeline";
+
+export const BOTTOM_MIDI = 0;
+export const TOP_MIDI = 119;
+export const MIN_DURATION = STEPS_PER_BEAT / 480; // one MIDI tick; not a snap grid
+export const FREE_NUDGE = 0.25;
+export type Note = Project["notes"][number];
+type Geometry = Pick<Note, "midi" | "start" | "duration">;
+type SnapMode = "floor" | "round" | "ceil";
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+const EPS = 1e-9;
+
+export function timeBetween(value: number, lo: number, hi: number, snap: number, mode: SnapMode): number | null {
+  if (hi < lo || !Number.isFinite(value)) return null;
+  if (!(snap > 0)) return clamp(value, lo, hi);
+  const minIndex = Math.ceil(lo / snap - EPS), maxIndex = Math.floor(hi / snap + EPS);
+  if (minIndex > maxIndex) return null;
+  const scaled = value / snap;
+  const index = mode === "floor" ? Math.floor(scaled + EPS) : mode === "ceil" ? Math.ceil(scaled - EPS) : Math.round(scaled);
+  return clamp(clamp(index, minIndex, maxIndex) * snap, lo, hi);
+}
+export function createGeometry(midi: number, time: number, snap: number): Geometry {
+  const start = timeBetween(time, 0, TOTAL_STEPS - MIN_DURATION, snap, "floor") ?? 0;
+  return { midi: clamp(Math.round(midi), BOTTOM_MIDI, TOP_MIDI), start, duration: Math.min(STEPS_PER_BEAT, TOTAL_STEPS - start) };
+}
+export function resizeDuration(start: number, end: number, snap: number): number | null {
+  if (start < 0 || start >= TOTAL_STEPS) return null;
+  const minEnd = Math.min(TOTAL_STEPS, start + MIN_DURATION);
+  const result = timeBetween(end, minEnd, TOTAL_STEPS, snap, "ceil");
+  return result === null ? null : result - start;
+}
+export function validGeometry(n: Geometry): boolean {
+  return Number.isInteger(n.midi) && n.midi >= BOTTOM_MIDI && n.midi <= TOP_MIDI &&
+    Number.isFinite(n.start) && Number.isFinite(n.duration) && n.start >= 0 && n.duration > 0 &&
+    n.start + n.duration <= TOTAL_STEPS + EPS;
+}
+function groupBounds(group: Geometry[]) {
+  if (!group.length || !group.every(validGeometry)) return null;
+  return {
+    loTime: -Math.min(...group.map(n => n.start)),
+    hiTime: Math.max(0, TOTAL_STEPS - Math.max(...group.map(n => n.start + n.duration))),
+    loPitch: BOTTOM_MIDI - Math.min(...group.map(n => n.midi)),
+    hiPitch: TOP_MIDI - Math.max(...group.map(n => n.midi)),
+  };
+}
+export function dragDelta(group: Geometry[], anchor: Geometry, time: number, midi: number, snap: number) {
+  const b = groupBounds(group);
+  if (!b) return { time: 0, pitch: 0 };
+  const target = timeBetween(time, anchor.start + b.loTime, anchor.start + b.hiTime, snap, "round");
+  return { time: target === null ? 0 : target - anchor.start, pitch: clamp(Math.round(midi) - anchor.midi, b.loPitch, b.hiPitch) };
+}
+export function translateSelected(notes: Note[], ids: string[], time: number, pitch: number): Note[] {
+  const set = new Set(ids), group = notes.filter(n => set.has(n.id)), b = groupBounds(group);
+  if (!b || time < b.loTime - EPS || time > b.hiTime + EPS || pitch < b.loPitch || pitch > b.hiPitch || (!time && !pitch)) return notes;
+  return notes.map(n => set.has(n.id) ? { ...n, start: Math.max(0,n.start + time), midi: n.midi + pitch } : n);
+}
+export function quantizeSelected(notes: Note[], ids: string[], step: number): Note[] {
+  if (!(step > 0)) return notes;
+  const set = new Set(ids);
+  return notes.map(n => {
+    if (!set.has(n.id) || !validGeometry(n)) return n;
+    const start = timeBetween(n.start, 0, TOTAL_STEPS - n.duration, step, "round");
+    return start === null || start === n.start ? n : { ...n, start };
+  });
+}
+export function fitCopies<T extends Geometry>(items: T[], anchor: number, snap: number): T[] | null {
+  if (!items.length || !items.every(validGeometry)) return null;
+  const first = Math.min(...items.map(n => n.start));
+  const span = Math.max(...items.map(n => n.start + n.duration)) - first;
+  const start = timeBetween(anchor, 0, Math.max(0, TOTAL_STEPS - span), snap, "floor");
+  if (start === null) return null;
+  return items.map(n => ({ ...n, start: start + (n.start - first) }));
+}
