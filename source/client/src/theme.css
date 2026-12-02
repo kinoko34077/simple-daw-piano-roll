@@ -38,7 +38,8 @@
 }
 
 @layer base {
-  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+  /* Native controls have a minimum tap target; score objects use musical geometry. */
+  button, select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2rem;
   }
   /* keyboard / switch-control users always get a visible focus ring */
