@@ -2082,6 +2082,7 @@ export function App() {
               onPointerUp={(e) => finishScrubPointer(e.pointerId)}
               onPointerCancel={(e) => finishScrubPointer(e.pointerId)}
               onLostPointerCapture={(e) => finishScrubPointer(e.pointerId)}
+              onContextMenu={(e) => e.preventDefault()}
               onDoubleClick={() => zoomToFit()}
             >
               {Array.from({ length: TOTAL_BARS }, (_, b) => (
