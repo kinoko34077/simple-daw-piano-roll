@@ -1,4 +1,4 @@
-import { TOTAL_STEPS, TOP_MIDI, BOTTOM_MIDI, STEPS_PER_BEAT } from "./timeline";
+import { TOTAL_STEPS, TOP_MIDI, BOTTOM_MIDI, STEPS_PER_BEAT, STEPS_PER_BAR } from "./timeline";
 import { SNAP_ITEMS } from "./edit";
 import type { Range } from "./playback";
 
@@ -136,4 +136,20 @@ export function strokePolyline(points: readonly Point[], cellW: number, rowH: nu
     const p = memoPoint(pt, cellW, rowH);
     return `${Math.max(0, p.x)},${p.y}`;
   }).join(" ");
+}
+
+// Project every boundary from its musical index, never from a repeated
+// raster tile or an accumulated rounded interval. Four paths keep the
+// DOM size independent of the number of boundaries.
+export function gridLinePaths(cellW: number, rowH: number) {
+  const rows = TOP_MIDI - BOTTOM_MIDI + 1;
+  const w = TOTAL_STEPS * cellW, h = rows * rowH;
+  const bars: string[] = [], beats: string[] = [], steps: string[] = [], pitches: string[] = [];
+  for (let i = 0; i <= TOTAL_STEPS; i++) {
+    const x = i * cellW;
+    const group = i % STEPS_PER_BAR === 0 ? bars : i % STEPS_PER_BEAT === 0 ? beats : steps;
+    group.push(`M${x} 0V${h}`);
+  }
+  for (let i = 0; i <= rows; i++) pitches.push(`M0 ${i * rowH}H${w}`);
+  return { bars: bars.join(" "), beats: beats.join(" "), steps: steps.join(" "), pitches: pitches.join(" ") };
 }
