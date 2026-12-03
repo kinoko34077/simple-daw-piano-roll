@@ -291,6 +291,8 @@ export function App() {
   // by dragging its handle (or the menu steppers). The ruler drag itself
   // is seek/scrub only — it can never morph into a loop edit.
   const loopHandleRef = useRef<{ edge: keyof Range; id: number; offset: number; before: Range } | null>(null);
+  const scrubPointerRef = useRef<number | null>(null);
+  const bpmSliderPointerRef = useRef<number | null>(null);
   // Where the current single-finger press started; any long-press timer
   // is cancelled the moment the pointer moves past MOVE_THRESHOLD from
   // here, shared by every long-press judgement (notes, empty cells).
@@ -324,6 +326,16 @@ export function App() {
   const { playing, playStep, scrubIds, audioError, currentPosition, togglePlay, stopPlay,
     startPreview, updatePreview, stopPreview, beginScrub, moveScrub, finishScrub } =
     useTransport({ project, projectRef, loop, loopRange, metroOn, volume, scrubAudition });
+  const finishScrubPointer = (id: number) => {
+    if (scrubPointerRef.current !== id) return;
+    scrubPointerRef.current = null;
+    finishScrub();
+  };
+  const finishBpmSlider = (id: number, commit: boolean) => {
+    if (bpmSliderPointerRef.current !== id) return;
+    bpmSliderPointerRef.current = null;
+    finishEdit("bpm-slider", commit);
+  };
   useEffect(() => () => stopAutoScroll(), []);
 
   // ---------- view preferences ----------
@@ -657,6 +669,8 @@ export function App() {
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const liveSet = new Set(liveSelIds ?? []);
   const scrubSet = useMemo(() => new Set(scrubIds), [scrubIds]);
+  const foregroundNote = (n: Note) => selectedSet.has(n.id) || liveSet.has(n.id) || scrubSet.has(n.id) ||
+    (playing && playStep >= n.start && playStep < n.start + n.duration);
   // Playback position changes do not invalidate the static roll layers.
   const keyRows = useMemo(() => Array.from({ length: ROWS }, (_, i) => {
       const midi = TOP_MIDI - i;
@@ -716,7 +730,7 @@ export function App() {
 
   const eraseAt = (x: number, y: number, stepFloat: number, midi: number) => {
     const p = projectRef.current;
-    const hit = noteAt(p.notes, midi, stepFloat);
+    const hit = noteAt(p.notes, midi, stepFloat, foregroundNote);
     if (hit) { deleteNote(hit.id); return; }
     // Hidden annotations cannot be targeted by the visible eraser.
     if (!showMemos) return;
@@ -848,7 +862,7 @@ export function App() {
 
   // One pointer lifetime for the complete roll, including keys and memo overlays.
   const registerRollPointer = (e: React.PointerEvent, capture: HTMLElement): boolean => {
-    if (toolbarDragRef.current || (e.pointerType === "mouse" && e.button !== 0)) return false;
+    if (toolbarDragRef.current || scrubPointerRef.current !== null || loopHandleRef.current || bpmSliderPointerRef.current !== null || (e.pointerType === "mouse" && e.button !== 0)) return false;
     const points = pointersRef.current;
     if (points.has(e.pointerId)) return false;
     points.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -920,7 +934,7 @@ export function App() {
       return;
     }
     if (tool === "select") {
-      const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat);
+      const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat, foregroundNote);
       tapCandidateRef.current = { tool, x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
       // drag immediately draws the range-selection rectangle
       dragRef.current = { kind: "select", x0: pos.x, y0: pos.y };
@@ -950,7 +964,7 @@ export function App() {
       return;
     }
     // note tool
-    const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat);
+    const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat, foregroundNote);
 
     tapCandidateRef.current = { tool: "note", x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
 
@@ -1217,6 +1231,15 @@ export function App() {
   // must abandon an unfinished edit and stop any held audition.
   const abandonRollRef = useRef<(id?: number) => void>(() => {});
   abandonRollRef.current = (id?: number) => {
+    const scrub = scrubPointerRef.current;
+    if (scrub !== null && (id === undefined || id === scrub)) {
+      if (id === undefined) { scrubPointerRef.current = null; stopPlay(false); }
+      else finishScrubPointer(scrub);
+    }
+    const loopDrag = loopHandleRef.current;
+    if (loopDrag && (id === undefined || id === loopDrag.id)) finishLoopDrag(loopDrag.id, true);
+    const slider = bpmSliderPointerRef.current;
+    if (slider !== null && (id === undefined || id === slider)) finishBpmSlider(slider, false);
     const toolbarDrag = toolbarDragRef.current;
     if (toolbarDrag && (id === undefined || toolbarDrag.id === id)) {
       toolbarDragRef.current = null;
@@ -1270,6 +1293,7 @@ export function App() {
       setTip(null);
     }
     if (bpmOpen && !target.closest('[data-popover="bpm"],[data-popover-trigger="bpm"]')) {
+      if (bpmSliderPointerRef.current !== null) finishBpmSlider(bpmSliderPointerRef.current, false);
       const focused = document.activeElement;
       if (focused instanceof HTMLElement && focused.closest('[data-popover="bpm"]')) focused.blur();
       setBpmOpen(false);
@@ -1462,7 +1486,7 @@ export function App() {
   };
   const toolbarPanProps = {
     onPointerDownCapture: (e: ReactPointerEvent<HTMLElement>) => {
-      if (toolbarDragRef.current || pointersRef.current.size > 0 || !e.isPrimary || e.button !== 0) return;
+      if (toolbarDragRef.current || pointersRef.current.size > 0 || scrubPointerRef.current !== null || loopHandleRef.current || bpmSliderPointerRef.current !== null || !e.isPrimary || e.button !== 0) return;
       toolbarSuppressClickRef.current = false;
       const target = e.target instanceof Element ? e.target : null;
       const button = target?.closest("button");
@@ -1670,9 +1694,15 @@ export function App() {
                 min={BPM_MIN}
                 max={BPM_MAX}
                 value={project.bpm}
-                onPointerDown={() => beginEdit("bpm-slider")}
-                onPointerUp={() => finishEdit("bpm-slider")}
-                onPointerCancel={() => finishEdit("bpm-slider", false)}
+                onPointerDown={(e) => {
+                  if (!e.isPrimary || e.button !== 0 || bpmSliderPointerRef.current !== null) return;
+                  bpmSliderPointerRef.current = e.pointerId;
+                  beginEdit("bpm-slider");
+                }}
+                onPointerUp={(e) => finishBpmSlider(e.pointerId, true)}
+                onPointerCancel={(e) => finishBpmSlider(e.pointerId, false)}
+                onLostPointerCapture={(e) => finishBpmSlider(e.pointerId, false)}
+                onBlur={() => { if (bpmSliderPointerRef.current !== null) finishBpmSlider(bpmSliderPointerRef.current, false); }}
                 onChange={(e) => setProject((p) => ({ ...p, bpm: Number(e.target.value) }))}
                 className="mt-2 w-full"
               />
@@ -2021,7 +2051,10 @@ export function App() {
               role="button"
               aria-label="再生位置を設定(ドラッグでシークと試聴、ループ範囲は両端のハンドルで調整、ダブルタップで全体表示)"
               onPointerDown={(e) => {
-                try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
+                if (!e.isPrimary || e.button !== 0 || scrubPointerRef.current !== null || loopHandleRef.current ||
+                    pointersRef.current.size || toolbarDragRef.current || bpmSliderPointerRef.current !== null) return;
+                scrubPointerRef.current = e.pointerId;
+                try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* window fallback */ }
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                 const step = clamp((e.clientX - rect.left) / cellW, 0, TOTAL_STEPS);
                 // Seek/scrub ONLY. There is deliberately no long-press
@@ -2030,11 +2063,13 @@ export function App() {
                 beginScrub(step);
               }}
               onPointerMove={(e) => {
+                if (scrubPointerRef.current !== e.pointerId) return;
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                 moveScrub(clamp((e.clientX - rect.left) / cellW, 0, TOTAL_STEPS));
               }}
-              onPointerUp={finishScrub}
-              onPointerCancel={finishScrub}
+              onPointerUp={(e) => finishScrubPointer(e.pointerId)}
+              onPointerCancel={(e) => finishScrubPointer(e.pointerId)}
+              onLostPointerCapture={(e) => finishScrubPointer(e.pointerId)}
               onDoubleClick={() => zoomToFit()}
             >
               {Array.from({ length: TOTAL_BARS }, (_, b) => (
@@ -2086,9 +2121,11 @@ export function App() {
                       })(), width: 28, cursor: "ew-resize" }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
-                        try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
+                        if (!e.isPrimary || e.button !== 0 || scrubPointerRef.current !== null || loopHandleRef.current ||
+                            pointersRef.current.size || toolbarDragRef.current || bpmSliderPointerRef.current !== null) return;
                         const parent = (e.currentTarget as HTMLElement).parentElement;
-                        if (!parent || loopHandleRef.current) return;
+                        if (!parent) return;
+                        try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* window fallback */ }
                         loopHandleRef.current = { edge, id: e.pointerId, offset: e.clientX - parent.getBoundingClientRect().left - x, before: loopRange };
                       }}
                       onPointerMove={(e) => {
@@ -2648,8 +2685,9 @@ export function App() {
           role="listbox"
           aria-label="クオンタイズ一覧(FL Studio表記)"
           onKeyDown={(e) => magnetList.keys(e, 1)}
-          className="fixed z-[65] w-44 rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-1 shadow-2xl"
-          style={{ left: `min(${magnetAnchor.left}px, calc(100vw - 11rem - 4px))`, top: magnetAnchor.top }}
+          className="fixed z-[65] flex w-44 flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-1 shadow-2xl"
+          style={{ left: `min(${magnetAnchor.left}px, calc(100vw - 11rem - 4px))`, top: magnetAnchor.top,
+            height: `min(calc(${SNAP_ITEMS.length} * 2.25rem + 0.5rem + 2px), max(0px, calc(100dvh - ${magnetAnchor.top}px - 4px - env(safe-area-inset-bottom,0px))))` }}
         >
           {SNAP_ITEMS.map((it, i) => {
             const isHi = magnetList.highlight === i;
@@ -2663,7 +2701,7 @@ export function App() {
                 tabIndex={magnetList.clickable ? 0 : -1}
                 aria-selected={isCur}
                 onClick={() => magnetList.choose(i)}
-                className={`flex h-9 w-full items-center justify-between rounded-lg px-2.5 font-mono text-[0.8125rem] text-[var(--text)] ${
+                className={`flex min-h-0 flex-1 w-full items-center justify-between rounded-lg px-2.5 font-mono text-[0.8125rem] text-[var(--text)] ${
                   isHi
                     ? "bg-[#5eead4] font-bold text-black"
                     : isCur
