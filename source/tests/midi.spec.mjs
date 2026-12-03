@@ -68,3 +68,21 @@ test('static equal offsets share safely; incompatible overlap refuses instead of
   expect(()=>encodeMidi({bpm:120,notes:incompatible})).toThrow(/15チャンネル/);
   expect(()=>encodeMidi({bpm:120,notes:[note(60,0,0,0)]})).toThrow();
 });
+
+test('recoverable channel fragmentation retries without corrupting pitch or durations', () => {
+  const input = [note(60,0,0,2),note(60,0,1,8),note(64,0,1.5,8),...Array.from({length:14},(_,i)=>note(70,i+1,3,5))];
+  const bytes = encodeMidi({bpm:120,notes:input});
+  const result = decode(bytes);
+  expect(result.notes).toHaveLength(17);
+  expect(new Set(result.notes.map(n=>n.ch)).size).toBe(15);
+  for (const n of input) {
+    const found = result.notes.find(v=>v.midi===n.midi && v.start===Math.round(n.start*120) && v.end===Math.round((n.start+n.duration)*120) && Math.abs(v.cents-n.cents)<0.013);
+    expect(found).toBeDefined();
+  }
+  const a = result.notes.find(n=>n.midi===60 && n.start===0);
+  const b = result.notes.find(n=>n.midi===60 && n.start===120);
+  const c = result.notes.find(n=>n.midi===64);
+  expect(b.ch).toBe(c.ch);
+  expect(a.ch).not.toBe(b.ch);
+  expect(encodeMidi({bpm:120,notes:input})).toEqual(bytes);
+});
