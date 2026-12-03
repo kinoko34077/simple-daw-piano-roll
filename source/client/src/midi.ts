@@ -38,7 +38,6 @@ export function encodeMidi(project: Pick<Project, "bpm" | "notes">): Uint8Array 
   rpn(0, 0, BEND_RANGE / 100, 0);
   for (const ch of MEMBERS) rpn(ch, 0, BEND_RANGE / 100, 0);
 
-  const slots: Slot[] = MEMBERS.map(channel => ({ channel, cents: 0, voices: [] }));
   const notes = project.notes.map(n => {
     if (!Number.isInteger(n.midi) || n.midi < 0 || n.midi > 127 ||
         !Number.isFinite(n.start) || n.start < 0 || !Number.isFinite(n.duration) || n.duration <= 0 ||
@@ -49,29 +48,47 @@ export function encodeMidi(project: Pick<Project, "bpm" | "notes">): Uint8Array 
     if (end > 0x0fffffff) throw new Error("MIDIの時間範囲を超えています。");
     return { ...n, start, end };
   }).sort((a, b) => a.start - b.start);
-  const release = (until: number) => {
-    for (const slot of slots) {
-      for (const v of slot.voices) if (v.end <= until) emit(v.end, 0x80 | v.channel, v.midi, 0);
-      slot.voices = slot.voices.filter(v => v.end > until);
+  // Keep successful existing exports byte-for-byte compatible. Only when
+  // first-fit exhausts the members, retry with compatible occupied slots
+  // ordered by their latest remaining end, avoiding stranded short slots.
+  // Both attempts enforce the same pitch-bend and repeated-key constraints.
+  const allocate = (preferLongTail: boolean): Event[] | null => {
+    const slots: Slot[] = MEMBERS.map(channel => ({ channel, cents: 0, voices: [] }));
+    const assigned: Event[] = [];
+    const emit = (tick: number, ...bytes: number[]) => assigned.push({ tick, bytes });
+    const release = (until: number) => {
+      for (const slot of slots) {
+        for (const v of slot.voices) if (v.end <= until) emit(v.end, 0x80 | v.channel, v.midi, 0);
+        slot.voices = slot.voices.filter(v => v.end > until);
+      }
+    };
+    for (const n of notes) {
+      release(n.start);
+      let slot: Slot | undefined;
+      let longest = -Infinity;
+      for (const candidate of slots) {
+        if (!candidate.voices.length || candidate.cents !== n.cents ||
+            candidate.voices.some(v => v.midi === n.midi)) continue;
+        if (!preferLongTail) { slot = candidate; break; }
+        const end = candidate.voices.reduce((latest, v) => Math.max(latest, v.end), -Infinity);
+        if (end > longest) { slot = candidate; longest = end; }
+      }
+      slot ??= slots.find(s => !s.voices.length);
+      if (!slot) return null;
+      if (!slot.voices.length) {
+        const bend = Math.max(0, Math.min(16383, Math.round(8192 + n.cents * 8192 / BEND_RANGE)));
+        emit(n.start, 0xe0 | slot.channel, bend & 127, bend >>> 7);
+        slot.cents = n.cents;
+      }
+      emit(n.start, 0x90 | slot.channel, n.midi, 100);
+      slot.voices.push({ channel: slot.channel, midi: n.midi, end: n.end });
     }
+    release(Infinity);
+    return assigned;
   };
-  for (const n of notes) {
-    release(n.start);
-    // Static equal offsets can share a channel without changing another pitch.
-    // Prefer a compatible occupied channel to avoid needless channel exhaustion.
-    // Never share overlapping repetitions of the same MIDI key.
-    const slot = slots.find(s => s.voices.length && s.cents === n.cents &&
-      s.voices.every(v => v.midi !== n.midi)) ?? slots.find(s => !s.voices.length);
-    if (!slot) throw new Error("同時発音の音高を15チャンネルで保持できません。音の重なりを確認してください。");
-    if (!slot.voices.length) {
-      const bend = Math.max(0, Math.min(16383, Math.round(8192 + n.cents * 8192 / BEND_RANGE)));
-      emit(n.start, 0xe0 | slot.channel, bend & 127, bend >>> 7);
-      slot.cents = n.cents;
-    }
-    emit(n.start, 0x90 | slot.channel, n.midi, 100);
-    slot.voices.push({ channel: slot.channel, midi: n.midi, end: n.end });
-  }
-  release(Infinity);
+  const assigned = allocate(false) ?? allocate(true);
+  if (!assigned) throw new Error("現在の割当方式では音高を15チャンネルに保持して割り当てられませんでした。音の重なりを確認してください。");
+  for (const event of assigned) events.push(event);
   // Stable sort preserves insertion order at equal ticks: setup, off, bend, on.
   events.sort((a, b) => a.tick - b.tick);
   const track: number[] = [];
