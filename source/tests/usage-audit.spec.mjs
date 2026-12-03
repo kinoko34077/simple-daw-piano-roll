@@ -21,13 +21,13 @@ async function releaseAt(page,locator){const p=await center(locator);await page.
 test('fractional grid coordinates use independent musical boundaries for every bar beat step and pitch',()=>{
   for(const [w,h] of [[1,1],[2.63,3.79],[7.27,11.37],[18.123456,20.6789],[48,40]]){
     const p=gridLinePaths(w,h);
-    const xs=[...Object.entries(p).filter(([k])=>k!=='pitches').flatMap(([k,v])=>v.split(' ').map(seg=>({k,x:Number(seg.match(/^M(.+) 0V/)[1])})))].sort((a,b)=>a.x-b.x);
+    const xs=[...Object.entries(p).filter(([k])=>k!=='pitches').flatMap(([k,v])=>[...v.matchAll(/M([^ ]+) 0V([^ ]+)/g)].map(m=>({k,x:Number(m[1])})))].sort((a,b)=>a.x-b.x);
     expect(xs).toHaveLength(129);
     for(let i=0;i<129;i++){
       expect(xs[i].x).toBeCloseTo(i*w,9);
       expect(xs[i].k).toBe(i%16===0?'bars':i%4===0?'beats':'steps');
     }
-    const ys=p.pitches.split(' ').map(seg=>Number(seg.match(/^M0 (.+)H/)[1]));
+    const ys=[...p.pitches.matchAll(/M0 ([^ ]+)H([^ ]+)/g)].map(m=>Number(m[1]));
     expect(ys).toHaveLength(121);
     ys.forEach((y,i)=>expect(y).toBeCloseTo(i*h,9));
   }
