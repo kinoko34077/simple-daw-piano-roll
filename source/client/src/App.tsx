@@ -221,6 +221,7 @@ export function App() {
 
   const [tool, setTool] = useState<Tool>("note");
   const [inputCents, setInputCents] = useState(initialView.inputCents ?? 0);
+  const inputCentsRef = useRef(inputCents);
   const [memoColor, setMemoColor] = useState<string>(MEMO_COLORS[0] ?? "#FF7EB6");
   const [snapIdx, setSnapIdx] = useState(initialView.snapIdx ?? 1); // SNAP_ITEMS index; default "Step"
   const snapOn = snapIdx > 0; // "(none)" selected = magnet off
@@ -462,6 +463,7 @@ export function App() {
   };
   // Cents edits from the inspector apply to every selected note.
   const applyCents = (cents: number) => {
+    inputCentsRef.current = cents;
     setInputCents(cents);
     const ids = new Set(selectedIds.length > 0 ? selectedIds : primaryId ? [primaryId] : []);
     if (!ids.size) return;
@@ -749,7 +751,7 @@ export function App() {
   const createNoteAt = (midi: number, stepFloat: number, dragEnd?: number): Note => {
     const geometry = createGeometry(midi, stepFloat, snapStep);
     const duration = dragEnd === undefined ? geometry.duration : resizeDuration(geometry.start, dragEnd, snapStep) ?? geometry.duration;
-    const n: Note = { id: uid(), ...geometry, duration, cents: inputCents };
+    const n: Note = { id: uid(), ...geometry, duration, cents: inputCentsRef.current };
     setProject((p) => ({ ...p, notes: [...p.notes, n] }));
     setSelectedIds([n.id]);
     setPrimaryId(n.id);
@@ -1007,7 +1009,7 @@ export function App() {
     // (create + resize), or a long-press (range selection)
     takeDragSnapshot();
     dragRef.current = { kind: "pending", x: pos.x, y: pos.y, midi: pos.midi, stepFloat: pos.stepFloat };
-    startPreview(pos.midi, inputCents);
+    startPreview(pos.midi, inputCentsRef.current);
     armLongPress(pos.x, pos.y);
   };
 
@@ -1269,15 +1271,22 @@ export function App() {
   useEffect(() => {
     const prune = (e: PointerEvent) => abandonRollRef.current(e.pointerId);
     const blur = () => abandonRollRef.current();
+    const hide = () => {
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && focused.matches("[data-commit-on-leave]")) focused.blur();
+      abandonRollRef.current();
+    };
     window.addEventListener("pointerup", prune);
     window.addEventListener("pointercancel", prune);
     window.addEventListener("lostpointercapture", prune);
     window.addEventListener("blur", blur);
+    window.addEventListener("pagehide", hide, true);
     return () => {
       window.removeEventListener("pointerup", prune);
       window.removeEventListener("pointercancel", prune);
       window.removeEventListener("lostpointercapture", prune);
       window.removeEventListener("blur", blur);
+      window.removeEventListener("pagehide", hide, true);
     };
   }, []);
 
@@ -1286,6 +1295,10 @@ export function App() {
   const dismissOutside = useEffectEvent((e: PointerEvent) => {
     const target = e.target instanceof Element ? e.target : null;
     if (!target) return;
+    // Commit inline fields before the next pointer action can replace the
+    // selected object or unmount its input (blur is not guaranteed on removal).
+    const field = document.activeElement;
+    if (field instanceof HTMLElement && field.matches("[data-commit-on-leave]") && !field.contains(target)) field.blur();
     if (!gridRef.current?.contains(target)) completedTapRef.current = null;
     if (e.isPrimary && tipTimerRef.current !== null && tipStartRef.current === null) {
       window.clearTimeout(tipTimerRef.current);
@@ -1294,8 +1307,6 @@ export function App() {
     }
     if (bpmOpen && !target.closest('[data-popover="bpm"],[data-popover-trigger="bpm"]')) {
       if (bpmSliderPointerRef.current !== null) finishBpmSlider(bpmSliderPointerRef.current, false);
-      const focused = document.activeElement;
-      if (focused instanceof HTMLElement && focused.closest('[data-popover="bpm"]')) focused.blur();
       setBpmOpen(false);
     }
     if (menuOpen && !target.closest('[data-popover="menu"],[data-popover-trigger="menu"]')) setMenuOpen(false);
@@ -1674,6 +1685,7 @@ export function App() {
                 <button type="button" aria-label="BPMを下げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm - 1, BPM_MIN, BPM_MAX) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconMinus size={16} /></button>
                 <input
                   aria-label="BPM"
+                  data-commit-on-leave
                   type="number"
                   step="any"
                   min={BPM_MIN}
@@ -1695,7 +1707,8 @@ export function App() {
                 max={BPM_MAX}
                 value={project.bpm}
                 onPointerDown={(e) => {
-                  if (!e.isPrimary || e.button !== 0 || bpmSliderPointerRef.current !== null) return;
+                  if (!e.isPrimary || e.button !== 0 || bpmSliderPointerRef.current !== null ||
+                      pointersRef.current.size || scrubPointerRef.current !== null || loopHandleRef.current || toolbarDragRef.current) return;
                   bpmSliderPointerRef.current = e.pointerId;
                   beginEdit("bpm-slider");
                 }}
@@ -2033,10 +2046,9 @@ export function App() {
         </div>
       )}
 
-      {audioError && <div role="status" className="shrink-0 bg-[var(--surface2)] px-2 py-1 text-xs text-red-300">音声を開始できませんでした。再生または試聴を再試行してください。</div>}
-
       {/* piano roll */}
       <div className="relative min-h-0 flex-1">
+      {audioError && <div role="status" className="pointer-events-none absolute left-12 right-2 z-30 rounded bg-[var(--surface2)] px-2 py-1 text-xs text-red-300" style={{ top: RULER_H + 4 }}>音声を開始できませんでした。再生または試聴を再試行してください。</div>}
       <div ref={scrollRef} className="roll-scroll h-full touch-none overflow-auto" onScroll={onScrollSave}>
         <div style={{ width: KEY_W + gridW }}>
           {/* ruler */}
@@ -2324,6 +2336,7 @@ export function App() {
                     <input
                       key={t.id}
                       aria-label="テキストメモ編集"
+                      data-commit-on-leave
                       autoFocus
                       value={t.text}
                       placeholder="メモを入力"
@@ -2476,6 +2489,7 @@ export function App() {
             {centEditingId === selectedNote.id ? (
               <input
                 aria-label="セント調整 (¢)"
+                data-commit-on-leave
                 type="number"
                 inputMode="numeric"
                 min={-100}
@@ -2567,7 +2581,7 @@ export function App() {
                     colour a note takes when the preset is applied.
                     Press-drag highlight is ring + bold + size, not
                     colour alone. */}
-                <div className="grid grid-cols-2 gap-1">
+                <div className="grid grid-cols-2 grid-rows-5 gap-1" style={{ height: "min(13.5rem, max(0px, calc(100dvh - 5rem - env(safe-area-inset-bottom,0px))))" }}>
                   {CENT_GRID_ROWS.flat().map((d) => {
                     const c = d.v;
                     const isHi = centList.highlight === c;
@@ -2582,7 +2596,7 @@ export function App() {
                         aria-selected={isCur}
                         onClick={() => centList.choose(c)}
                         style={{ background: d.bg }}
-                        className={`flex h-10 items-center justify-center rounded-lg font-mono text-black ${
+                        className={`flex min-h-0 items-center justify-center rounded-lg font-mono text-black ${
                           isHi
                             ? "text-base font-bold shadow-[inset_0_0_0_3px_rgba(0,0,0,0.85)]"
                             : isCur
@@ -2625,6 +2639,7 @@ export function App() {
             <span className="text-sm font-bold" style={{ color: selectedText.color }}>テキストメモ</span>
             {editingTextId !== selectedText.id && <input
               aria-label="テキストメモ内容"
+              data-commit-on-leave
               type="text"
               value={selectedText.text}
               onFocus={() => beginEdit("text")}
