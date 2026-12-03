@@ -39,8 +39,12 @@ test('audio resume denial leaves editing available and reports retry',async({pag
     localStorage.setItem('jianyi-daw-pianororu:view',JSON.stringify({cellW:18,rowH:20,sl:0}));
   });
   await page.goto('./');
+  const grid=page.getByRole('application',{name:'ピアノロール グリッド'});
+  await expect(grid).toBeVisible();
+  const before=await grid.boundingBox();
   await page.getByRole('button',{name:'再生',exact:true}).click();
   await expect(page.getByRole('status').filter({hasText:'音声を開始できませんでした'})).toBeVisible();
+  expect(await grid.boundingBox()).toEqual(before);
   await expect(page.getByRole('button',{name:'再生',exact:true})).toBeVisible();
   const notes=page.locator('[data-note-id]');await expect(notes).toHaveCount(1);
   await page.mouse.click(100,450);await expect(notes).toHaveCount(2);

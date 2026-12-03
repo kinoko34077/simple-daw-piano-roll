@@ -16,8 +16,11 @@ export function lastWhere<T>(items: T[], predicate: (item: T) => boolean): T | u
     if (item !== undefined && predicate(item)) return item;
   }
 }
-export function noteAt(notes: Note[], midi: number, step: number): Note | undefined {
-  return lastWhere(notes, n => n.midi === midi && step >= n.start && step < n.start + n.duration);
+export function noteAt(notes: Note[], midi: number, step: number, foreground?: (n: Note) => boolean): Note | undefined {
+  const contains = (n: Note) => n.midi === midi && step >= n.start && step < n.start + n.duration;
+  // Selected and sounding notes paint above ordinary notes. Resolve the
+  // same foreground order before falling back to reverse paint order.
+  return (foreground && lastWhere(notes, n => contains(n) && foreground(n))) ?? lastWhere(notes, contains);
 }
 export function mapChanged<T>(items: T[], map: (value: T) => T): T[] {
   let next: T[] | undefined;

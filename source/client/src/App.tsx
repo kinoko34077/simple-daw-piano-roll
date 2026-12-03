@@ -3,7 +3,7 @@ import type { Project } from "./project";
 import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
 import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, KEY_W, RULER_H, loadView, persistView,
-  beginPinchState, advancePinch, pinchAnchorScroll, gridPosition, memoPoint, strokePolyline, type PinchState } from "./view";
+  beginPinchState, advancePinch, pinchAnchorScroll, gridPosition, memoPoint, strokePolyline, gridLinePaths, type PinchState } from "./view";
 import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry, freqOf, noteExtent } from "./timeline";
 import { useTransport } from "./transport";
@@ -221,6 +221,7 @@ export function App() {
 
   const [tool, setTool] = useState<Tool>("note");
   const [inputCents, setInputCents] = useState(initialView.inputCents ?? 0);
+  const inputCentsRef = useRef(inputCents);
   const [memoColor, setMemoColor] = useState<string>(MEMO_COLORS[0] ?? "#FF7EB6");
   const [snapIdx, setSnapIdx] = useState(initialView.snapIdx ?? 1); // SNAP_ITEMS index; default "Step"
   const snapOn = snapIdx > 0; // "(none)" selected = magnet off
@@ -291,6 +292,8 @@ export function App() {
   // by dragging its handle (or the menu steppers). The ruler drag itself
   // is seek/scrub only — it can never morph into a loop edit.
   const loopHandleRef = useRef<{ edge: keyof Range; id: number; offset: number; before: Range } | null>(null);
+  const scrubPointerRef = useRef<number | null>(null);
+  const bpmSliderPointerRef = useRef<number | null>(null);
   // Where the current single-finger press started; any long-press timer
   // is cancelled the moment the pointer moves past MOVE_THRESHOLD from
   // here, shared by every long-press judgement (notes, empty cells).
@@ -324,6 +327,16 @@ export function App() {
   const { playing, playStep, scrubIds, audioError, currentPosition, togglePlay, stopPlay,
     startPreview, updatePreview, stopPreview, beginScrub, moveScrub, finishScrub } =
     useTransport({ project, projectRef, loop, loopRange, metroOn, volume, scrubAudition });
+  const finishScrubPointer = (id: number) => {
+    if (scrubPointerRef.current !== id) return;
+    scrubPointerRef.current = null;
+    finishScrub();
+  };
+  const finishBpmSlider = (id: number, commit: boolean) => {
+    if (bpmSliderPointerRef.current !== id) return;
+    bpmSliderPointerRef.current = null;
+    finishEdit("bpm-slider", commit);
+  };
   useEffect(() => () => stopAutoScroll(), []);
 
   // ---------- view preferences ----------
@@ -436,6 +449,7 @@ export function App() {
   };
   const gridW = TOTAL_STEPS * cellW;
   const gridH = ROWS * rowH;
+  const gridLines = useMemo(() => gridLinePaths(cellW, rowH), [cellW, rowH]);
   const divStep = SNAP_ITEMS[snapIdx]?.step ?? 1;
   const snapStep = snapOn ? divStep : 0;
 
@@ -449,6 +463,7 @@ export function App() {
   };
   // Cents edits from the inspector apply to every selected note.
   const applyCents = (cents: number) => {
+    inputCentsRef.current = cents;
     setInputCents(cents);
     const ids = new Set(selectedIds.length > 0 ? selectedIds : primaryId ? [primaryId] : []);
     if (!ids.size) return;
@@ -656,6 +671,8 @@ export function App() {
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const liveSet = new Set(liveSelIds ?? []);
   const scrubSet = useMemo(() => new Set(scrubIds), [scrubIds]);
+  const foregroundNote = (n: Note) => selectedSet.has(n.id) || liveSet.has(n.id) || scrubSet.has(n.id) ||
+    (playing && playStep >= n.start && playStep < n.start + n.duration);
   // Playback position changes do not invalidate the static roll layers.
   const keyRows = useMemo(() => Array.from({ length: ROWS }, (_, i) => {
       const midi = TOP_MIDI - i;
@@ -667,10 +684,10 @@ export function App() {
           tabIndex={-1}
           aria-label={`鍵盤 ${noteName(midi)}(タップで試聴、ドラッグで無音スクロール)`}
           onContextMenu={(e) => e.preventDefault()}
-          className={`flex w-full touch-none items-center justify-end border-b border-r pr-1.5 font-mono text-[10px] ${
+          className={`absolute left-0 flex w-full touch-none items-center justify-end border-b border-r pr-1.5 font-mono text-[10px] ${
             black ? "border-[#0b0e13] bg-[#23262b] text-[#9aa4b0]" : "border-[#c9ced6] bg-[#e8eaed] text-[#333]"
           } ${midi % 12 === 0 ? "font-bold" : ""}`}
-          style={{ height: rowH, minHeight: rowH, fontSize: Math.min(10, rowH * 0.8), lineHeight: `${rowH}px`, overflow: "hidden" }}
+          style={{ top: i * rowH, height: rowH, minHeight: rowH, fontSize: Math.min(10, rowH * 0.8), lineHeight: `${rowH}px`, overflow: "hidden" }}
         >
           {midi % 12 === 0 || rowH >= 26 ? noteName(midi) : ""}
         </button>
@@ -715,7 +732,7 @@ export function App() {
 
   const eraseAt = (x: number, y: number, stepFloat: number, midi: number) => {
     const p = projectRef.current;
-    const hit = noteAt(p.notes, midi, stepFloat);
+    const hit = noteAt(p.notes, midi, stepFloat, foregroundNote);
     if (hit) { deleteNote(hit.id); return; }
     // Hidden annotations cannot be targeted by the visible eraser.
     if (!showMemos) return;
@@ -734,7 +751,7 @@ export function App() {
   const createNoteAt = (midi: number, stepFloat: number, dragEnd?: number): Note => {
     const geometry = createGeometry(midi, stepFloat, snapStep);
     const duration = dragEnd === undefined ? geometry.duration : resizeDuration(geometry.start, dragEnd, snapStep) ?? geometry.duration;
-    const n: Note = { id: uid(), ...geometry, duration, cents: inputCents };
+    const n: Note = { id: uid(), ...geometry, duration, cents: inputCentsRef.current };
     setProject((p) => ({ ...p, notes: [...p.notes, n] }));
     setSelectedIds([n.id]);
     setPrimaryId(n.id);
@@ -847,7 +864,7 @@ export function App() {
 
   // One pointer lifetime for the complete roll, including keys and memo overlays.
   const registerRollPointer = (e: React.PointerEvent, capture: HTMLElement): boolean => {
-    if (toolbarDragRef.current || (e.pointerType === "mouse" && e.button !== 0)) return false;
+    if (toolbarDragRef.current || scrubPointerRef.current !== null || loopHandleRef.current || bpmSliderPointerRef.current !== null || (e.pointerType === "mouse" && e.button !== 0)) return false;
     const points = pointersRef.current;
     if (points.has(e.pointerId)) return false;
     points.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -919,7 +936,7 @@ export function App() {
       return;
     }
     if (tool === "select") {
-      const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat);
+      const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat, foregroundNote);
       tapCandidateRef.current = { tool, x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
       // drag immediately draws the range-selection rectangle
       dragRef.current = { kind: "select", x0: pos.x, y0: pos.y };
@@ -949,7 +966,7 @@ export function App() {
       return;
     }
     // note tool
-    const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat);
+    const hit = noteAt(projectRef.current.notes, pos.midi, pos.stepFloat, foregroundNote);
 
     tapCandidateRef.current = { tool: "note", x: e.clientX, y: e.clientY, noteId: hit?.id ?? null };
 
@@ -992,7 +1009,7 @@ export function App() {
     // (create + resize), or a long-press (range selection)
     takeDragSnapshot();
     dragRef.current = { kind: "pending", x: pos.x, y: pos.y, midi: pos.midi, stepFloat: pos.stepFloat };
-    startPreview(pos.midi, inputCents);
+    startPreview(pos.midi, inputCentsRef.current);
     armLongPress(pos.x, pos.y);
   };
 
@@ -1216,6 +1233,15 @@ export function App() {
   // must abandon an unfinished edit and stop any held audition.
   const abandonRollRef = useRef<(id?: number) => void>(() => {});
   abandonRollRef.current = (id?: number) => {
+    const scrub = scrubPointerRef.current;
+    if (scrub !== null && (id === undefined || id === scrub)) {
+      if (id === undefined) { scrubPointerRef.current = null; stopPlay(false); }
+      else finishScrubPointer(scrub);
+    }
+    const loopDrag = loopHandleRef.current;
+    if (loopDrag && (id === undefined || id === loopDrag.id)) finishLoopDrag(loopDrag.id, true);
+    const slider = bpmSliderPointerRef.current;
+    if (slider !== null && (id === undefined || id === slider)) finishBpmSlider(slider, false);
     const toolbarDrag = toolbarDragRef.current;
     if (toolbarDrag && (id === undefined || toolbarDrag.id === id)) {
       toolbarDragRef.current = null;
@@ -1245,15 +1271,22 @@ export function App() {
   useEffect(() => {
     const prune = (e: PointerEvent) => abandonRollRef.current(e.pointerId);
     const blur = () => abandonRollRef.current();
+    const hide = () => {
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && focused.matches("[data-commit-on-leave]")) focused.blur();
+      abandonRollRef.current();
+    };
     window.addEventListener("pointerup", prune);
     window.addEventListener("pointercancel", prune);
     window.addEventListener("lostpointercapture", prune);
     window.addEventListener("blur", blur);
+    window.addEventListener("pagehide", hide, true);
     return () => {
       window.removeEventListener("pointerup", prune);
       window.removeEventListener("pointercancel", prune);
       window.removeEventListener("lostpointercapture", prune);
       window.removeEventListener("blur", blur);
+      window.removeEventListener("pagehide", hide, true);
     };
   }, []);
 
@@ -1262,6 +1295,10 @@ export function App() {
   const dismissOutside = useEffectEvent((e: PointerEvent) => {
     const target = e.target instanceof Element ? e.target : null;
     if (!target) return;
+    // Commit inline fields before the next pointer action can replace the
+    // selected object or unmount its input (blur is not guaranteed on removal).
+    const field = document.activeElement;
+    if (field instanceof HTMLElement && field.matches("[data-commit-on-leave]") && !field.contains(target)) field.blur();
     if (!gridRef.current?.contains(target)) completedTapRef.current = null;
     if (e.isPrimary && tipTimerRef.current !== null && tipStartRef.current === null) {
       window.clearTimeout(tipTimerRef.current);
@@ -1269,8 +1306,7 @@ export function App() {
       setTip(null);
     }
     if (bpmOpen && !target.closest('[data-popover="bpm"],[data-popover-trigger="bpm"]')) {
-      const focused = document.activeElement;
-      if (focused instanceof HTMLElement && focused.closest('[data-popover="bpm"]')) focused.blur();
+      if (bpmSliderPointerRef.current !== null) finishBpmSlider(bpmSliderPointerRef.current, false);
       setBpmOpen(false);
     }
     if (menuOpen && !target.closest('[data-popover="menu"],[data-popover-trigger="menu"]')) setMenuOpen(false);
@@ -1461,7 +1497,7 @@ export function App() {
   };
   const toolbarPanProps = {
     onPointerDownCapture: (e: ReactPointerEvent<HTMLElement>) => {
-      if (toolbarDragRef.current || pointersRef.current.size > 0 || !e.isPrimary || e.button !== 0) return;
+      if (toolbarDragRef.current || pointersRef.current.size > 0 || scrubPointerRef.current !== null || loopHandleRef.current || bpmSliderPointerRef.current !== null || !e.isPrimary || e.button !== 0) return;
       toolbarSuppressClickRef.current = false;
       const target = e.target instanceof Element ? e.target : null;
       const button = target?.closest("button");
@@ -1649,6 +1685,7 @@ export function App() {
                 <button type="button" aria-label="BPMを下げる" onClick={() => setProject((p) => ({ ...p, bpm: clamp(p.bpm - 1, BPM_MIN, BPM_MAX) }))} className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--surface)]"><IconMinus size={16} /></button>
                 <input
                   aria-label="BPM"
+                  data-commit-on-leave
                   type="number"
                   step="any"
                   min={BPM_MIN}
@@ -1669,9 +1706,16 @@ export function App() {
                 min={BPM_MIN}
                 max={BPM_MAX}
                 value={project.bpm}
-                onPointerDown={() => beginEdit("bpm-slider")}
-                onPointerUp={() => finishEdit("bpm-slider")}
-                onPointerCancel={() => finishEdit("bpm-slider", false)}
+                onPointerDown={(e) => {
+                  if (!e.isPrimary || e.button !== 0 || bpmSliderPointerRef.current !== null ||
+                      pointersRef.current.size || scrubPointerRef.current !== null || loopHandleRef.current || toolbarDragRef.current) return;
+                  bpmSliderPointerRef.current = e.pointerId;
+                  beginEdit("bpm-slider");
+                }}
+                onPointerUp={(e) => finishBpmSlider(e.pointerId, true)}
+                onPointerCancel={(e) => finishBpmSlider(e.pointerId, false)}
+                onLostPointerCapture={(e) => finishBpmSlider(e.pointerId, false)}
+                onBlur={() => { if (bpmSliderPointerRef.current !== null) finishBpmSlider(bpmSliderPointerRef.current, false); }}
                 onChange={(e) => setProject((p) => ({ ...p, bpm: Number(e.target.value) }))}
                 className="mt-2 w-full"
               />
@@ -2002,10 +2046,9 @@ export function App() {
         </div>
       )}
 
-      {audioError && <div role="status" className="shrink-0 bg-[var(--surface2)] px-2 py-1 text-xs text-red-300">音声を開始できませんでした。再生または試聴を再試行してください。</div>}
-
       {/* piano roll */}
       <div className="relative min-h-0 flex-1">
+      {audioError && <div role="status" className="pointer-events-none absolute left-12 right-2 z-30 rounded bg-[var(--surface2)] px-2 py-1 text-xs text-red-300" style={{ top: RULER_H + 4 }}>音声を開始できませんでした。再生または試聴を再試行してください。</div>}
       <div ref={scrollRef} className="roll-scroll h-full touch-none overflow-auto" onScroll={onScrollSave}>
         <div style={{ width: KEY_W + gridW }}>
           {/* ruler */}
@@ -2020,7 +2063,10 @@ export function App() {
               role="button"
               aria-label="再生位置を設定(ドラッグでシークと試聴、ループ範囲は両端のハンドルで調整、ダブルタップで全体表示)"
               onPointerDown={(e) => {
-                try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
+                if (!e.isPrimary || e.button !== 0 || scrubPointerRef.current !== null || loopHandleRef.current ||
+                    pointersRef.current.size || toolbarDragRef.current || bpmSliderPointerRef.current !== null) return;
+                scrubPointerRef.current = e.pointerId;
+                try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* window fallback */ }
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                 const step = clamp((e.clientX - rect.left) / cellW, 0, TOTAL_STEPS);
                 // Seek/scrub ONLY. There is deliberately no long-press
@@ -2029,11 +2075,14 @@ export function App() {
                 beginScrub(step);
               }}
               onPointerMove={(e) => {
+                if (scrubPointerRef.current !== e.pointerId) return;
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                 moveScrub(clamp((e.clientX - rect.left) / cellW, 0, TOTAL_STEPS));
               }}
-              onPointerUp={finishScrub}
-              onPointerCancel={finishScrub}
+              onPointerUp={(e) => finishScrubPointer(e.pointerId)}
+              onPointerCancel={(e) => finishScrubPointer(e.pointerId)}
+              onLostPointerCapture={(e) => finishScrubPointer(e.pointerId)}
+              onContextMenu={(e) => e.preventDefault()}
               onDoubleClick={() => zoomToFit()}
             >
               {Array.from({ length: TOTAL_BARS }, (_, b) => (
@@ -2085,9 +2134,11 @@ export function App() {
                       })(), width: 28, cursor: "ew-resize" }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
-                        try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* noop */ }
+                        if (!e.isPrimary || e.button !== 0 || scrubPointerRef.current !== null || loopHandleRef.current ||
+                            pointersRef.current.size || toolbarDragRef.current || bpmSliderPointerRef.current !== null) return;
                         const parent = (e.currentTarget as HTMLElement).parentElement;
-                        if (!parent || loopHandleRef.current) return;
+                        if (!parent) return;
+                        try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* window fallback */ }
                         loopHandleRef.current = { edge, id: e.pointerId, offset: e.clientX - parent.getBoundingClientRect().left - x, before: loopRange };
                       }}
                       onPointerMove={(e) => {
@@ -2139,7 +2190,7 @@ export function App() {
                 where the two sticky axes cross. */}
             <div
               className="sticky left-0 z-10 shrink-0 touch-none bg-[#0b0e13]"
-              style={{ width: KEY_W }}
+              style={{ width: KEY_W, height: gridH }}
               onPointerDown={(e) => {
                 const el = e.currentTarget as HTMLElement;
                 if (!registerRollPointer(e, el)) return;
@@ -2184,15 +2235,6 @@ export function App() {
                 width: gridW,
                 height: gridH,
                 background: "#12161d",
-                // Line hierarchy by weight AND strength:
-                // bar (2px, strongest) > beat (1px) > 16th subdivision.
-                backgroundImage: [
-                  `linear-gradient(to right, rgba(230,237,243,0.30) 2px, transparent 2px)`,
-                  `linear-gradient(to right, rgba(230,237,243,0.15) 1px, transparent 1px)`,
-                  `linear-gradient(to right, rgba(230,237,243,0.055) 1px, transparent 1px)`,
-                  `linear-gradient(to bottom, rgba(230,237,243,0.05) 1px, transparent 1px)`,
-                ].join(","),
-                backgroundSize: `${cellW * STEPS_PER_BEAT * BEATS_PER_BAR}px ${rowH}px, ${cellW * STEPS_PER_BEAT}px ${rowH}px, ${cellW}px ${rowH}px, ${cellW}px ${rowH}px`,
                 cursor: tool === "pen" ? "crosshair" : tool === "text" ? "text" : tool === "hand" ? "grab" : tool === "select" ? "crosshair" : "pointer",
               }}
               onPointerDown={onGridDown}
@@ -2202,6 +2244,15 @@ export function App() {
               onLostPointerCapture={onGridUp}
               onContextMenu={(e) => e.preventDefault()}
             >
+              {/* Direct musical coordinates: no background tile rounding or
+                  accumulated row offsets at fractional zoom. */}
+              <svg data-grid-lines aria-hidden="true" className="pointer-events-none absolute inset-0" width="100%" height="100%" shapeRendering="crispEdges" fill="none" stroke="#e6edf3">
+                <path data-grid-axis="pitch" d={gridLines.pitches} strokeOpacity={0.05} />
+                <path data-grid-axis="step" d={gridLines.steps} strokeOpacity={0.055} />
+                <path data-grid-axis="beat" d={gridLines.beats} strokeOpacity={0.15} />
+                <path data-grid-axis="bar" d={gridLines.bars} strokeWidth={2} strokeOpacity={0.30} />
+              </svg>
+
               {/* row shading, matching the keyboard: white-key rows are
                   the LIGHTER rows, black-key rows are darker. C rows get
                   a stronger top border (octave boundary) and a left-edge
@@ -2286,6 +2337,7 @@ export function App() {
                     <input
                       key={t.id}
                       aria-label="テキストメモ編集"
+                      data-commit-on-leave
                       autoFocus
                       value={t.text}
                       placeholder="メモを入力"
@@ -2438,6 +2490,7 @@ export function App() {
             {centEditingId === selectedNote.id ? (
               <input
                 aria-label="セント調整 (¢)"
+                data-commit-on-leave
                 type="number"
                 inputMode="numeric"
                 min={-100}
@@ -2529,7 +2582,7 @@ export function App() {
                     colour a note takes when the preset is applied.
                     Press-drag highlight is ring + bold + size, not
                     colour alone. */}
-                <div className="grid grid-cols-2 gap-1">
+                <div className="grid grid-cols-2 grid-rows-5 gap-1" style={{ height: "min(13.5rem, max(0px, calc(100dvh - 5rem - env(safe-area-inset-bottom,0px))))" }}>
                   {CENT_GRID_ROWS.flat().map((d) => {
                     const c = d.v;
                     const isHi = centList.highlight === c;
@@ -2544,7 +2597,7 @@ export function App() {
                         aria-selected={isCur}
                         onClick={() => centList.choose(c)}
                         style={{ background: d.bg }}
-                        className={`flex h-10 items-center justify-center rounded-lg font-mono text-black ${
+                        className={`flex min-h-0 items-center justify-center rounded-lg font-mono text-black ${
                           isHi
                             ? "text-base font-bold shadow-[inset_0_0_0_3px_rgba(0,0,0,0.85)]"
                             : isCur
@@ -2587,6 +2640,7 @@ export function App() {
             <span className="text-sm font-bold" style={{ color: selectedText.color }}>テキストメモ</span>
             {editingTextId !== selectedText.id && <input
               aria-label="テキストメモ内容"
+              data-commit-on-leave
               type="text"
               value={selectedText.text}
               onFocus={() => beginEdit("text")}
@@ -2647,8 +2701,9 @@ export function App() {
           role="listbox"
           aria-label="クオンタイズ一覧(FL Studio表記)"
           onKeyDown={(e) => magnetList.keys(e, 1)}
-          className="fixed z-[65] w-44 rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-1 shadow-2xl"
-          style={{ left: `min(${magnetAnchor.left}px, calc(100vw - 11rem - 4px))`, top: magnetAnchor.top }}
+          className="fixed z-[65] flex w-44 flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-1 shadow-2xl"
+          style={{ left: `min(${magnetAnchor.left}px, calc(100vw - 11rem - 4px))`, top: magnetAnchor.top,
+            height: `min(calc(${SNAP_ITEMS.length} * 2.25rem + 0.5rem + 2px), max(0px, calc(100dvh - ${magnetAnchor.top}px - 4px - env(safe-area-inset-bottom,0px))))` }}
         >
           {SNAP_ITEMS.map((it, i) => {
             const isHi = magnetList.highlight === i;
@@ -2662,7 +2717,7 @@ export function App() {
                 tabIndex={magnetList.clickable ? 0 : -1}
                 aria-selected={isCur}
                 onClick={() => magnetList.choose(i)}
-                className={`flex h-9 w-full items-center justify-between rounded-lg px-2.5 font-mono text-[0.8125rem] text-[var(--text)] ${
+                className={`flex min-h-0 flex-1 w-full items-center justify-between rounded-lg px-2.5 font-mono text-[0.8125rem] text-[var(--text)] ${
                   isHi
                     ? "bg-[#5eead4] font-bold text-black"
                     : isCur

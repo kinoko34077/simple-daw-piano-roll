@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent, type MouseEvent, type KeyboardEvent } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type PointerEvent, type MouseEvent, type KeyboardEvent } from "react";
 
 type Options = {
   key: "cent" | "snap";
@@ -59,6 +59,30 @@ export function usePressList({key, enabled = true, onCommit, onOpen, onStart, on
   useEffect(() => {
     if (!enabled && mode !== "closed") close();
   }, [enabled, mode]);
+  // Pointer capture is not guaranteed across window/tab departure.
+  // Normal completion clears the owner before the window fallback runs.
+  const abandon = useEffectEvent((id?: number) => {
+    if (id === undefined ? mode !== "closed" || pointer.current !== null : pointer.current === id) close();
+  });
+  useEffect(() => {
+    const cancelPointer = (e: globalThis.PointerEvent) => abandon(e.pointerId);
+    const cancelAll = () => abandon();
+    const hide = () => { if (document.visibilityState === "hidden") cancelAll(); };
+    window.addEventListener("pointerup", cancelPointer);
+    window.addEventListener("pointercancel", cancelPointer);
+    window.addEventListener("lostpointercapture", cancelPointer);
+    window.addEventListener("blur", cancelAll);
+    window.addEventListener("pagehide", cancelAll);
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      window.removeEventListener("pointerup", cancelPointer);
+      window.removeEventListener("pointercancel", cancelPointer);
+      window.removeEventListener("lostpointercapture", cancelPointer);
+      window.removeEventListener("blur", cancelAll);
+      window.removeEventListener("pagehide", cancelAll);
+      document.removeEventListener("visibilitychange", hide);
+    };
+  }, []);
   function end(e: PointerEvent<HTMLButtonElement>) {
     if (pointer.current !== e.pointerId) return;
     const value = e.type === "pointerup" ? valueAt(e.clientX, e.clientY) : null;

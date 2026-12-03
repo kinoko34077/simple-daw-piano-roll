@@ -178,6 +178,14 @@ test('V03 diagonal pinch uses independent axes and maintains score anchor; keys 
     const end=await rect();
     expect(end.w).toBeCloseTo(after.w,0);expect(end.h/after.h).toBeCloseTo(1.4,2);
     expect(Math.abs(end.y+(350-after.y)/after.h*end.h-350)).toBeLessThan(2);
+    // Fractional dimensions from both actual pinches must align every
+    // absolute key row with the corresponding musical grid boundary.
+    const view=await page.evaluate(()=>JSON.parse(localStorage.getItem('jianyi-daw-pianororu:view')));
+    const keys=await page.getByRole('button',{name:/^鍵盤 /}).evaluateAll(es=>es.map(e=>e.getBoundingClientRect().top));
+    expect(keys).toHaveLength(120);
+    keys.forEach((y,i)=>expect(Math.abs(y-(end.y+i*view.rowH))).toBeLessThan(.06));
+    const paths=g.locator('[data-grid-lines]');
+    await expect(paths.locator('[data-grid-axis="bar"]')).toHaveAttribute('d',new RegExp('M'+String(16*view.cellW).replace('.','\\.')+' 0V'));
     expect(await get()).toHaveLength(1);
   }finally{await context.close();}
 });
