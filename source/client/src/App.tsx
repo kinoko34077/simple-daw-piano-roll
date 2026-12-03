@@ -3,7 +3,7 @@ import type { Project } from "./project";
 import { readStoredRaw, downloadProjectBackup } from "./api";
 import { useProjectState } from "./project-state";
 import { CELL_MIN, CELL_MAX, ROW_MIN, ROW_MAX, KEY_W, RULER_H, loadView, persistView,
-  beginPinchState, advancePinch, pinchAnchorScroll, gridPosition, memoPoint, strokePolyline, type PinchState } from "./view";
+  beginPinchState, advancePinch, pinchAnchorScroll, gridPosition, memoPoint, strokePolyline, gridLinePaths, type PinchState } from "./view";
 import { encodeMidi } from "./midi";
 import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, BPM_MIN, BPM_MAX, visibleDuration, validGeometry, freqOf, noteExtent } from "./timeline";
 import { useTransport } from "./transport";
@@ -436,6 +436,7 @@ export function App() {
   };
   const gridW = TOTAL_STEPS * cellW;
   const gridH = ROWS * rowH;
+  const gridLines = useMemo(() => gridLinePaths(cellW, rowH), [cellW, rowH]);
   const divStep = SNAP_ITEMS[snapIdx]?.step ?? 1;
   const snapStep = snapOn ? divStep : 0;
 
@@ -667,10 +668,10 @@ export function App() {
           tabIndex={-1}
           aria-label={`鍵盤 ${noteName(midi)}(タップで試聴、ドラッグで無音スクロール)`}
           onContextMenu={(e) => e.preventDefault()}
-          className={`flex w-full touch-none items-center justify-end border-b border-r pr-1.5 font-mono text-[10px] ${
+          className={`absolute left-0 flex w-full touch-none items-center justify-end border-b border-r pr-1.5 font-mono text-[10px] ${
             black ? "border-[#0b0e13] bg-[#23262b] text-[#9aa4b0]" : "border-[#c9ced6] bg-[#e8eaed] text-[#333]"
           } ${midi % 12 === 0 ? "font-bold" : ""}`}
-          style={{ height: rowH, minHeight: rowH, fontSize: Math.min(10, rowH * 0.8), lineHeight: `${rowH}px`, overflow: "hidden" }}
+          style={{ top: i * rowH, height: rowH, minHeight: rowH, fontSize: Math.min(10, rowH * 0.8), lineHeight: `${rowH}px`, overflow: "hidden" }}
         >
           {midi % 12 === 0 || rowH >= 26 ? noteName(midi) : ""}
         </button>
@@ -2139,7 +2140,7 @@ export function App() {
                 where the two sticky axes cross. */}
             <div
               className="sticky left-0 z-10 shrink-0 touch-none bg-[#0b0e13]"
-              style={{ width: KEY_W }}
+              style={{ width: KEY_W, height: gridH }}
               onPointerDown={(e) => {
                 const el = e.currentTarget as HTMLElement;
                 if (!registerRollPointer(e, el)) return;
@@ -2184,15 +2185,6 @@ export function App() {
                 width: gridW,
                 height: gridH,
                 background: "#12161d",
-                // Line hierarchy by weight AND strength:
-                // bar (2px, strongest) > beat (1px) > 16th subdivision.
-                backgroundImage: [
-                  `linear-gradient(to right, rgba(230,237,243,0.30) 2px, transparent 2px)`,
-                  `linear-gradient(to right, rgba(230,237,243,0.15) 1px, transparent 1px)`,
-                  `linear-gradient(to right, rgba(230,237,243,0.055) 1px, transparent 1px)`,
-                  `linear-gradient(to bottom, rgba(230,237,243,0.05) 1px, transparent 1px)`,
-                ].join(","),
-                backgroundSize: `${cellW * STEPS_PER_BEAT * BEATS_PER_BAR}px ${rowH}px, ${cellW * STEPS_PER_BEAT}px ${rowH}px, ${cellW}px ${rowH}px, ${cellW}px ${rowH}px`,
                 cursor: tool === "pen" ? "crosshair" : tool === "text" ? "text" : tool === "hand" ? "grab" : tool === "select" ? "crosshair" : "pointer",
               }}
               onPointerDown={onGridDown}
@@ -2202,6 +2194,15 @@ export function App() {
               onLostPointerCapture={onGridUp}
               onContextMenu={(e) => e.preventDefault()}
             >
+              {/* Direct musical coordinates: no background tile rounding or
+                  accumulated row offsets at fractional zoom. */}
+              <svg data-grid-lines aria-hidden="true" className="pointer-events-none absolute inset-0" width="100%" height="100%" shapeRendering="crispEdges" fill="none" stroke="#e6edf3">
+                <path data-grid-axis="pitch" d={gridLines.pitches} strokeOpacity={0.05} />
+                <path data-grid-axis="step" d={gridLines.steps} strokeOpacity={0.055} />
+                <path data-grid-axis="beat" d={gridLines.beats} strokeOpacity={0.15} />
+                <path data-grid-axis="bar" d={gridLines.bars} strokeWidth={2} strokeOpacity={0.30} />
+              </svg>
+
               {/* row shading, matching the keyboard: white-key rows are
                   the LIGHTER rows, black-key rows are darker. C rows get
                   a stronger top border (octave boundary) and a left-edge
