@@ -9,7 +9,7 @@ import { TOTAL_BARS, BEATS_PER_BAR, STEPS_PER_BEAT, STEPS_PER_BAR, TOTAL_STEPS, 
 import { useTransport } from "./transport";
 import { moveLoopEdge, type Range } from "./playback";
 import { usePressList } from "./press-list";
-import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, prepareMove, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, noteAt, lastWhere, type Note } from "./edit";
+import { TOP_MIDI, BOTTOM_MIDI, SNAP_ITEMS, FREE_NUDGE, createGeometry, resizeDuration, prepareMove, translateSelected, quantizeSelected, fitCopies, mapChanged, patchItem, noteAt, lastWhere, adjacentNote, firstNote, type Note } from "./edit";
 import {
   IconCheck,
   IconChevronDown,
@@ -663,8 +663,7 @@ export function App() {
     else if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(e.key)) {
       e.preventDefault(); e.stopPropagation();
       const d = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
-      const sorted = [...project.notes].sort((a,b) => e.key === "ArrowUp" || e.key === "ArrowDown" ? b.midi-a.midi || a.start-b.start : a.start-b.start || b.midi-a.midi);
-      const next = sorted[sorted.findIndex(x=>x.id===id)+d];
+      const next = adjacentNote(project.notes, id, e.key === "ArrowUp" || e.key === "ArrowDown" ? "pitch" : "time", d);
       if (next) { setSelectedIds([next.id]); setPrimaryId(next.id); Array.from(gridRef.current?.querySelectorAll<HTMLElement>("[data-note-id]") ?? []).find(x=>x.dataset.noteId===next.id)?.focus(); }
     }
   }, [project.notes]);
@@ -1879,7 +1878,7 @@ export function App() {
             <div className="mt-3 grid grid-cols-4 gap-1.5" role="group" aria-label="表示位置へ移動">
               <button type="button" aria-label="先頭へ移動" onClick={() => scrollToStep(0)} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">先頭へ</button>
               <button type="button" aria-label="末尾へ移動" onClick={() => { const sc = scrollRef.current; if (sc) sc.scrollLeft = sc.scrollWidth; }} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">末尾へ</button>
-              <button type="button" aria-label="最初のノートへ移動" onClick={() => { const f = project.notes.length ? [...project.notes].sort((a, b) => a.start - b.start)[0] : undefined; if (f) scrollToStep(f.start, f.midi); }} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">最初の音</button>
+              <button type="button" aria-label="最初のノートへ移動" onClick={() => { const f = firstNote(project.notes); if (f) scrollToStep(f.start, f.midi); }} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">最初の音</button>
               <button type="button" aria-label="中央Cへ移動" onClick={() => scrollToStep(currentPosition(), 60)} className="rounded-lg bg-[var(--surface)] px-1 py-2 text-xs">中央C</button>
             </div>
 

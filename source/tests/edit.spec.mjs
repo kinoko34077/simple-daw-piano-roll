@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, validGeometry, mapChanged, patchItem, noteAt, prepareMove } from '../client/src/edit.ts';
+import { createGeometry, resizeDuration, dragDelta, translateSelected, quantizeSelected, fitCopies, validGeometry, mapChanged, patchItem, noteAt, prepareMove, adjacentNote, firstNote } from '../client/src/edit.ts';
 
 import { noteExtent, MIDI_TICKS_PER_BEAT, STEPS_PER_BEAT } from '../client/src/timeline.ts';
 const n=(id,start,duration,midi)=>({id,start,duration,midi,cents:33});
@@ -96,4 +96,43 @@ test('extent supports large groups without argument spread and distinguishes leg
   expect(noteExtent(legacy,true)).toEqual({start:126,end:128,low:60,high:60});
   expect(noteExtent([])).toBeNull();
   expect(createGeometry(60,128,0).duration).toBeCloseTo(STEPS_PER_BEAT/MIDI_TICKS_PER_BEAT,10);
+});
+
+
+test('single-neighbour and first-note scans match stable ranking without changing input',()=>{
+  const cases=[[],[n('one',4,1,60)]];
+  for(let seed=0;seed<24;seed++){
+    // Repeated positions and pitch/time ties, with varied insertion order.
+    cases.push(Array.from({length:160},(_,i)=>n(String(i),((i*17+seed*3)%13)/3,1,60+(i*7+seed)%5)));
+  }
+  for(const notes of cases){
+    const original=notes.slice();
+    expect(firstNote(notes)).toBe([...notes].sort((a,b)=>a.start-b.start)[0]);
+    for(const axis of ['time','pitch']){
+      const sorted=[...notes].sort((a,b)=>axis==='pitch'?b.midi-a.midi||a.start-b.start:a.start-b.start||b.midi-a.midi);
+      for(const id of [...notes.map(n=>n.id),'missing']){
+        const index=sorted.findIndex(x=>x.id===id);
+        for(const direction of [-1,1])
+          expect(adjacentNote(notes,id,axis,direction)).toBe(sorted[index+direction]);
+      }
+    }
+    expect(notes).toEqual(original);
+    expect(notes.every((item,i)=>item===original[i])).toBe(true);
+  }
+});
+
+test('keyboard navigation keeps stable overlap order and axis-specific focus',async({page})=>{
+  await page.setViewportSize({width:390,height:844});
+  await page.addInitScript(data=>{
+    localStorage.setItem('simple-daw-piano-roll:project:v1',JSON.stringify({updatedAt:null,project:data}));
+  },{bpm:120,notes:[n('a',4,2,60),n('b',1,1,62),n('c',4,2,60),n('d',4,2,65),n('e',8,1,58)],strokes:[],texts:[]});
+  await page.goto('./');
+  const note=id=>page.locator('[data-note-id="'+id+'"]');
+  await expect(note('a')).toBeVisible();
+  await note('a').focus();
+  for(const [key,id] of [['ArrowRight','c'],['ArrowLeft','a'],['ArrowLeft','d'],['ArrowRight','a'],['ArrowUp','b'],['ArrowDown','a']]){
+    await page.keyboard.press(key);
+    await expect(note(id)).toBeFocused();
+    await expect(note(id)).toHaveAttribute('aria-pressed','true');
+  }
 });
