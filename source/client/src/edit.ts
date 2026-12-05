@@ -22,6 +22,36 @@ export function noteAt(notes: Note[], midi: number, step: number, foreground?: (
   // same foreground order before falling back to reverse paint order.
   return (foreground && lastWhere(notes, n => contains(n) && foreground(n))) ?? lastWhere(notes, contains);
 }
+// Keyboard navigation needs only the immediate neighbour in the stable
+// musical order, not a sorted copy of the entire roll.
+export function adjacentNote(notes: readonly Note[], id: string, axis: "time" | "pitch", direction: -1 | 1): Note | undefined {
+  const compare = axis === "pitch"
+    ? (a: Note, b: Note) => b.midi - a.midi || a.start - b.start
+    : (a: Note, b: Note) => a.start - b.start || b.midi - a.midi;
+  const anchorIndex = notes.findIndex(n => n.id === id);
+  const anchor = notes[anchorIndex];
+  if (!anchor && direction < 0) return undefined;
+  let best: Note | undefined;
+  let bestIndex = -1;
+  for (const [i, n] of notes.entries()) {
+    // Source index is the implicit tie-break in the previous stable sort.
+    if (anchor && direction * (compare(n, anchor) || i - anchorIndex) <= 0) continue;
+    if (!best || direction * (compare(n, best) || i - bestIndex) < 0) {
+      best = n;
+      bestIndex = i;
+    }
+  }
+  return best;
+}
+
+export function firstNote(notes: readonly Note[]): Note | undefined {
+  let first: Note | undefined;
+  for (const n of notes) {
+    if (!first || n.start < first.start) first = n;
+  }
+  return first;
+}
+
 export function mapChanged<T>(items: T[], map: (value: T) => T): T[] {
   let next: T[] | undefined;
   for (const [i, item] of items.entries()) {
