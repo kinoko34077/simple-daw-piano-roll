@@ -136,3 +136,29 @@ test('keyboard navigation keeps stable overlap order and axis-specific focus',as
     await expect(note(id)).toHaveAttribute('aria-pressed','true');
   }
 });
+
+test('note hit testing retains foreground priority, reverse order and predicate calls',()=>{
+  const notes=[n('a',4,4,60),n('b',4,4,60),n('c',4,2,60),n('other',4,4,61)];
+  const calls=[];
+  expect(noteAt(notes,60,5,x=>{calls.push(x.id);return x.id==='a'||x.id==='b';})).toBe(notes[1]);
+  expect(calls).toEqual(['c','b']);
+  calls.length=0;
+  expect(noteAt(notes,60,5,x=>{calls.push(x.id);return false;})).toBe(notes[2]);
+  expect(calls).toEqual(['c','b','a']);
+  calls.length=0;
+  expect(noteAt(notes,60,6,x=>{calls.push(x.id);return x.id==='a';})).toBe(notes[0]);
+  expect(calls).toEqual(['b','a']);
+  expect(noteAt(notes,60,8,()=>true)).toBeUndefined();
+  expect(noteAt(notes,60,5)).toBe(notes[2]);
+});
+test('foreground miss and ordinary fallback never repeat geometry traversal',()=>{
+  let reads=0;
+  const notes=Array.from({length:1500},(_,i)=>({...n(String(i),4,2,60),get midi(){reads++;return i===0?60:61;}}));
+  expect(noteAt(notes,62,5,()=>false)).toBeUndefined();
+  expect(reads).toBe(1500);
+  reads=0;
+  const hit=noteAt(notes,60,5,()=>false);
+  const traversalReads=reads;
+  expect(hit===notes[0]).toBe(true);
+  expect(traversalReads).toBe(1500);
+});
