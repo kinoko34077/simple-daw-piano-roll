@@ -157,6 +157,8 @@ test('foreground miss and ordinary fallback never repeat geometry traversal',()=
   expect(noteAt(notes,62,5,()=>false)).toBeUndefined();
   expect(reads).toBe(1500);
   reads=0;
-  expect(noteAt(notes,60,5,()=>false)).toBe(notes[0]);
-  expect(reads).toBe(1500);
+  const hit=noteAt(notes,60,5,()=>false);
+  const traversalReads=reads;
+  expect(hit===notes[0]).toBe(true);
+  expect(traversalReads).toBe(1500);
 });
