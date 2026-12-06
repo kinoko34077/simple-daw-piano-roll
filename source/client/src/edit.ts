@@ -18,9 +18,16 @@ export function lastWhere<T>(items: T[], predicate: (item: T) => boolean): T | u
 }
 export function noteAt(notes: Note[], midi: number, step: number, foreground?: (n: Note) => boolean): Note | undefined {
   const contains = (n: Note) => n.midi === midi && step >= n.start && step < n.start + n.duration;
-  // Selected and sounding notes paint above ordinary notes. Resolve the
-  // same foreground order before falling back to reverse paint order.
-  return (foreground && lastWhere(notes, n => contains(n) && foreground(n))) ?? lastWhere(notes, contains);
+  if (!foreground) return lastWhere(notes, contains);
+  // Keep the first ordinary hit while seeking the topmost foreground hit.
+  let fallback: Note | undefined;
+  for (let i = notes.length - 1; i >= 0; i--) {
+    const n = notes[i];
+    if (n === undefined || !contains(n)) continue;
+    if (foreground(n)) return n;
+    fallback ??= n;
+  }
+  return fallback;
 }
 // Keyboard navigation needs only the immediate neighbour in the stable
 // musical order, not a sorted copy of the entire roll.
